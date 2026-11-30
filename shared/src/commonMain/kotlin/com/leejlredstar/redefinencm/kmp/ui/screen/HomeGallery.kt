@@ -26,6 +26,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.material3.carousel.CarouselDefaults
 import androidx.compose.material3.carousel.CarouselItemDrawInfo
 import androidx.compose.material3.carousel.CarouselItemScope
@@ -57,11 +58,13 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.CollectionInfo
 import androidx.compose.ui.semantics.CollectionItemInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.collectionInfo
 import androidx.compose.ui.semantics.collectionItemInfo
 import androidx.compose.ui.semantics.contentDescription
@@ -85,18 +88,19 @@ import com.leejlredstar.redefinencm.kmp.ui.theme.LocalReducedMotion
 import com.leejlredstar.redefinencm.kmp.ui.theme.rememberArtworkAccent
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal enum class HomeGalleryStyle { Track, Playlist }
 
 internal fun homeGalleryPreferredWidth(style: HomeGalleryStyle, width: Dp): Dp = when (style) {
     HomeGalleryStyle.Track -> (width * 0.48f).coerceIn(minOf(width, 112.dp), minOf(width, 156.dp))
-    HomeGalleryStyle.Playlist -> (width * 0.37f).coerceIn(minOf(width, 96.dp), minOf(width, 144.dp))
+    HomeGalleryStyle.Playlist -> (width * 0.44f).coerceIn(minOf(width, 132.dp), minOf(width, 172.dp))
 }
 
-// Turn the capsule proportions upright, not the image or caption. The rail still browses horizontally.
+// Keep playlist cards upright with balanced width for inset artwork and left-aligned titles.
 internal fun HomeGalleryStyle.baseHeight(preferredWidth: Dp): Dp = when (this) {
     HomeGalleryStyle.Track -> 112.dp
-    HomeGalleryStyle.Playlist -> preferredWidth / 0.64f
+    HomeGalleryStyle.Playlist -> preferredWidth / 0.78f
 }
 
 internal fun playlistCaptionLineLimit(visibleWidth: Float, fullWidth: Float): Int =
@@ -104,15 +108,12 @@ internal fun playlistCaptionLineLimit(visibleWidth: Float, fullWidth: Float): In
 
 private fun HomeGalleryStyle.cornerRadius(size: Size, density: Density): Float =
     (minOf(size.width, size.height) / 2f).let { full ->
-        if (this == HomeGalleryStyle.Playlist) full else minOf(full, with(density) { 16.dp.toPx() })
+        if (this == HomeGalleryStyle.Playlist) minOf(full, with(density) { 28.dp.toPx() })
+        else minOf(full, with(density) { 16.dp.toPx() })
     }
 
-private fun HomeGalleryStyle.captionInset(bounds: Rect, corner: Float, density: Density): Float = with(density) {
-    if (this@captionInset == HomeGalleryStyle.Playlist) {
-        // Lift the caption toward the wider part of a capsule as it becomes taller than wide.
-        val squeeze = (1f - bounds.width / bounds.height).coerceAtLeast(0f)
-        maxOf(10.dp.toPx(), corner * (0.32f + 0.95f * squeeze))
-    } else 8.dp.toPx()
+private fun HomeGalleryStyle.captionInset(density: Density): Float = with(density) {
+    if (this@captionInset == HomeGalleryStyle.Playlist) 14.dp.toPx() else 8.dp.toPx()
 }
 
 /**
@@ -236,10 +237,12 @@ private fun Modifier.galleryCaption(
     style: HomeGalleryStyle,
     title: String,
     subtitle: String?,
+    scrimColor: Color,
+    textColor: Color,
 ): Modifier {
     val measurer = rememberTextMeasurer()
     val playlist = style == HomeGalleryStyle.Playlist
-    val align = if (playlist) TextAlign.Center else TextAlign.Start
+    val align = TextAlign.Start
     val titleStyle = (if (playlist) MaterialTheme.typography.titleMediumEmphasized
         else MaterialTheme.typography.titleSmallEmphasized).copy(textAlign = align)
     val subtitleStyle = MaterialTheme.typography.bodySmall.copy(textAlign = align)
@@ -247,9 +250,9 @@ private fun Modifier.galleryCaption(
         val card = Rect(Offset.Zero, size)
         val bounds = info?.maskRect?.intersect(card) ?: card
         if (bounds.isEmpty) return@drawWithCache onDrawBehind {}
-        // Fit the text inside the actual mask and the rounded ends, not inside an invisible full-width card.
+        // Fit the text inside the actual mask and rounded frame, not inside an invisible full-width card.
         val corner = style.cornerRadius(bounds.size, this)
-        val captionBottom = bounds.bottom - style.captionInset(bounds, corner, this)
+        val captionBottom = bounds.bottom - style.captionInset(this)
         val availableHeight = captionBottom - (bounds.top + 4.dp.toPx())
         val titleLineHeight = titleStyle.lineHeight.toPx()
         val subtitleHeight = subtitleStyle.lineHeight.toPx()
@@ -259,10 +262,14 @@ private fun Modifier.galleryCaption(
         val lineLimit = if (playlist) playlistCaptionLineLimit(bounds.width, card.width) else 1
         val maxLines = ((availableHeight - reservedSubtitle) / titleLineHeight).toInt().coerceIn(0, lineLimit)
         val reservedTop = captionBottom - maxLines * titleLineHeight - reservedSubtitle
-        val width = homeGalleryCaptionWidth(bounds, corner, reservedTop, captionBottom, 8.dp.toPx())
+        val width = if (playlist) {
+            (bounds.width - 28.dp.toPx()).toInt().coerceAtLeast(0)
+        } else {
+            homeGalleryCaptionWidth(bounds, corner, reservedTop, captionBottom, 8.dp.toPx())
+        }
         // Only the genuinely tiny edge peeks are artwork-only. A medium card ellipsizes its
         // title at full opacity; its complete name remains on the clickable semantics node.
-        val showCaption = maxLines > 0 && width >= titleStyle.fontSize.toPx() * 3.5f
+        val showCaption = maxLines > 0 && width >= titleStyle.fontSize.toPx() * (if (playlist) 3.0f else 3.5f)
         val nameLayout = if (showCaption) measurer.measure(
             text = title, style = titleStyle, overflow = TextOverflow.Ellipsis, maxLines = maxLines,
             constraints = Constraints.fixedWidth(width),
@@ -272,25 +279,25 @@ private fun Modifier.galleryCaption(
             constraints = Constraints.fixedWidth(width),
         ) else null
         val captionTop = captionBottom - (nameLayout?.size?.height ?: 0) - (artistLayout?.size?.height ?: 0)
-        val captionLeft = bounds.center.x - width / 2f
-        // Like the original gallery, darken the cover itself instead of drawing a label tile.
-        // Reach the contrast floor before the first glyph, even over a white cover at large type.
+        val captionLeft = if (playlist) bounds.left + 14.dp.toPx() else bounds.center.x - width / 2f
+        val alphaAtTitle = if (playlist) 0.90f else 0.60f
+        val alphaAtBottom = if (playlist) 0.98f else 0.90f
         val darkAt = if (nameLayout == null) {
-            bounds.top + bounds.height * 0.70f
+            bounds.top + bounds.height * 0.68f
         } else captionTop.coerceAtLeast(bounds.top)
-        val fadeStart = (darkAt - bounds.height * 0.32f).coerceAtLeast(bounds.top)
+        val fadeStart = (darkAt - bounds.height * (if (playlist) 0.34f else 0.32f)).coerceAtLeast(bounds.top)
         val range = bounds.bottom - fadeStart
         val scrim = if (range > 0f) Brush.verticalGradient(
-            0f to if (darkAt == fadeStart) Color.Black.copy(alpha = 0.60f) else Color.Transparent,
-            ((darkAt - fadeStart) / range) to Color.Black.copy(alpha = 0.60f),
-            1f to Color.Black.copy(alpha = 0.90f),
+            0f to if (darkAt == fadeStart) scrimColor.copy(alpha = alphaAtTitle) else scrimColor.copy(alpha = 0f),
+            ((darkAt - fadeStart) / range) to scrimColor.copy(alpha = alphaAtTitle),
+            1f to scrimColor.copy(alpha = alphaAtBottom),
             startY = fadeStart, endY = bounds.bottom,
         ) else null
         onDrawBehind {
             if (scrim != null) drawRect(scrim, Offset(bounds.left, fadeStart), Size(bounds.width, range))
-            if (nameLayout != null) drawText(nameLayout, color = Color.White, topLeft = Offset(captionLeft, captionTop))
+            if (nameLayout != null) drawText(nameLayout, color = textColor, topLeft = Offset(captionLeft, captionTop))
             if (artistLayout != null) drawText(
-                artistLayout, color = Color.White,
+                artistLayout, color = textColor,
                 topLeft = Offset(captionLeft, captionBottom - artistLayout.size.height),
             )
         }
@@ -308,6 +315,8 @@ internal fun HomeGalleryCard(
     cover: String,
     title: String,
     subtitle: String? = null,
+    badgeText: String? = null,
+    badgeAccessibilityText: String? = null,
     isCurrent: Boolean = false,
     isPlaying: Boolean = false,
     onClick: () -> Unit,
@@ -323,10 +332,33 @@ internal fun HomeGalleryCard(
     val interaction = remember { MutableInteractionSource() }
     val focused = interaction.collectIsFocusedAsState()
     val press = rememberPressMorphProgress(interaction)
-    val frame = remember(style, press) {
+    val frame = remember(style, index, press) {
         object : Shape {
             override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
                 // Read progress in the outline: the carousel remembers its mask Shape.
+                if (style == HomeGalleryStyle.Playlist) {
+                    val p = press.value.coerceIn(0f, 1f)
+                    val large = with(density) { 28.dp.toPx() }
+                    val accent = with(density) { 12.dp.toPx() }
+                    val pressed = with(density) { 16.dp.toPx() }
+                    val maxCorner = minOf(size.width, size.height) / 2f
+                    val big = CornerRadius(minOf(large + (pressed - large) * p, maxCorner))
+                    val small = CornerRadius(minOf(accent + (pressed - accent) * p, maxCorner))
+                    val even = (index % 2 == 0) == (layoutDirection == LayoutDirection.Ltr)
+                    val topLeft = if (even) big else small
+                    val topRight = if (even) small else big
+                    val bottomRight = if (even) big else small
+                    val bottomLeft = if (even) small else big
+                    return Outline.Rounded(
+                        RoundRect(
+                            rect = Rect(Offset.Zero, size),
+                            topLeft = topLeft,
+                            topRight = topRight,
+                            bottomRight = bottomRight,
+                            bottomLeft = bottomLeft,
+                        ),
+                    )
+                }
                 val radius = CornerRadius(style.cornerRadius(size, density) * (1f - 0.35f * press.value.coerceIn(0f, 1f)))
                 return Outline.Rounded(RoundRect(Rect(Offset.Zero, size), radius))
             }
@@ -337,6 +369,13 @@ internal fun HomeGalleryCard(
     val playbackState = if (isCurrent) {
         if (isPlaying) strings.playing else strings.paused
     } else null
+    val scrimColor = if (style == HomeGalleryStyle.Playlist) palette.container else Color.Black
+    val captionColor = if (style == HomeGalleryStyle.Playlist) palette.onContainer else Color.White
+    val accessibilityLines = listOfNotNull(
+        title,
+        subtitle?.takeIf { it.isNotBlank() },
+        badgeAccessibilityText?.takeIf { it.isNotBlank() },
+    )
     Box(Modifier.fillMaxWidth().height(height).clip(shape)) {
         ExpressiveArtwork(
             model = cover,
@@ -356,25 +395,76 @@ internal fun HomeGalleryCard(
             },
         )
         // Decorative artwork continues beneath the status bar. Only the foreground ripple,
-        // captions, focus indicator and action are clipped by Home's foreground ruler.
+        // captions, badge, focus indicator and action are clipped by Home's foreground ruler.
         CompositionLocalProvider(LocalContentColor provides palette.onQuietContainer) {
             Box(
                 Modifier.matchParentSize().homeControl()
                     .clickable(interactionSource = interaction, role = Role.Button, onClick = onClick)
-                    .galleryCaption(info, style, title, subtitle)
+                    .galleryCaption(
+                        info = info,
+                        style = style,
+                        title = title,
+                        subtitle = subtitle,
+                        scrimColor = scrimColor,
+                        textColor = captionColor,
+                    )
                     .semantics {
                         collectionItemInfo = CollectionItemInfo(0, 1, index, 1)
-                        contentDescription = if (subtitle.isNullOrBlank()) title else "$title\n$subtitle"
+                        contentDescription = accessibilityLines.joinToString("\n")
                         if (playbackState != null) stateDescription = playbackState
                     },
             ) {
-                if (focused.value) {
+                if (style == HomeGalleryStyle.Playlist && !badgeText.isNullOrBlank()) {
                     Surface(
-                        modifier = Modifier.matchParentSize(),
-                        shape = shape,
-                        color = Color.Transparent,
-                        border = BorderStroke(2.dp, palette.onQuietContainer),
-                    ) {}
+                        shape = CircleShape,
+                        color = palette.quietContainer.copy(alpha = 0.92f),
+                        contentColor = palette.onQuietContainer,
+                        modifier = Modifier
+                            .clearAndSetSemantics {}
+                            .layout { measurable, constraints ->
+                                val maskRect = info?.maskRect
+                                val boundsLeft = maskRect?.left ?: 0f
+                                val boundsTop = maskRect?.top ?: 0f
+                                val boundsWidth = maskRect?.width ?: constraints.maxWidth.toFloat()
+                                val inset = 14.dp.toPx()
+                                val minBadgeCardWidth = 104.dp.toPx()
+                                val placeable = measurable.measure(
+                                    constraints.copy(
+                                        minWidth = 0,
+                                        minHeight = 0,
+                                        maxWidth = (boundsWidth - inset * 2f).toInt().coerceAtLeast(0),
+                                    ),
+                                )
+                                layout(constraints.maxWidth, constraints.maxHeight) {
+                                    if (boundsWidth >= minBadgeCardWidth && placeable.width > 0) {
+                                        val x = if (layoutDirection == LayoutDirection.Ltr) {
+                                            (boundsLeft + inset).roundToInt()
+                                        } else {
+                                            (boundsLeft + boundsWidth - inset - placeable.width).roundToInt()
+                                        }
+                                        placeable.place(x, (boundsTop + inset).roundToInt())
+                                    }
+                                }
+                            },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Text(
+                                text = badgeText,
+                                style = MaterialTheme.typography.labelSmallEmphasized,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
                 if (isCurrent) {
                     Surface(
@@ -393,6 +483,23 @@ internal fun HomeGalleryCard(
                     }
                 }
             }
+        }
+        // Tonal mat frame inset inside the live carousel mask so the cover sits within its palette.
+        if (style == HomeGalleryStyle.Playlist) {
+            Surface(
+                modifier = Modifier.matchParentSize(),
+                shape = shape,
+                color = Color.Transparent,
+                border = BorderStroke(5.dp, palette.quietContainer),
+            ) {}
+        }
+        if (focused.value) {
+            Surface(
+                modifier = Modifier.matchParentSize().homeControl(),
+                shape = shape,
+                color = Color.Transparent,
+                border = BorderStroke(2.dp, palette.onQuietContainer),
+            ) {}
         }
     }
 }

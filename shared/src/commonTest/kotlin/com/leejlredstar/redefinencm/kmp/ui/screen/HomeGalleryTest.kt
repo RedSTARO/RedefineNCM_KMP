@@ -16,7 +16,7 @@ class HomeGalleryTest {
             assertTrue(compact - target >= 56.dp + 8.dp)
         }
         assertEquals(156.dp, homeGalleryPreferredWidth(HomeGalleryStyle.Track, 900.dp))
-        assertEquals(144.dp, homeGalleryPreferredWidth(HomeGalleryStyle.Playlist, 900.dp))
+        assertEquals(172.dp, homeGalleryPreferredWidth(HomeGalleryStyle.Playlist, 900.dp))
     }
 
     @Test
@@ -29,9 +29,9 @@ class HomeGalleryTest {
 
     @Test
     fun uprightPlaylistStillHasATwoLineTitleWhenExpanded() {
-        assertEquals(2, playlistCaptionLineLimit(144f, 144f))
-        assertEquals(2, playlistCaptionLineLimit(120f, 144f))
-        assertEquals(1, playlistCaptionLineLimit(92f, 144f))
+        assertEquals(2, playlistCaptionLineLimit(172f, 172f))
+        assertEquals(2, playlistCaptionLineLimit(140f, 172f))
+        assertEquals(1, playlistCaptionLineLimit(110f, 172f))
     }
 
     @Test

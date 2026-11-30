@@ -22,16 +22,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -58,6 +61,7 @@ import androidx.compose.ui.layout.HorizontalRuler
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
@@ -71,6 +75,7 @@ import androidx.compose.ui.window.Dialog
 import com.leejlredstar.redefinencm.kmp.data.api.dto.RecommendResourceRecommend
 import com.leejlredstar.redefinencm.kmp.data.api.dto.SongDetailSongs
 import com.leejlredstar.redefinencm.kmp.i18n.UiText
+import com.leejlredstar.redefinencm.kmp.i18n.compactCount
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.i18n.text
 import com.leejlredstar.redefinencm.kmp.player.MediaInfo
@@ -465,6 +470,7 @@ private fun DailyPicksActions(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun HomePlaylists(
     items: List<RecommendResourceRecommend>,
@@ -481,6 +487,7 @@ private fun HomePlaylists(
     val showItems = errorMessage == null && !isLoading && items.isNotEmpty()
     var showAll by rememberSaveable { mutableStateOf(false) }
     val foreground = Modifier.padding(horizontal = gutter).homeControl()
+    val viewAllLabel = strings.viewAllRecommendedPlaylists
     HomeGallery(
         count = if (showItems) items.size else 0,
         style = HomeGalleryStyle.Playlist,
@@ -488,7 +495,38 @@ private fun HomePlaylists(
         modifier = modifier,
         header = { pager ->
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ExpressiveSectionTitle(text = title, modifier = foreground, action = pager)
+                val headerAction: (@Composable () -> Unit)? = if (pager != null || showItems) {
+                    {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            pager?.invoke()
+                            if (showItems) {
+                                FilledTonalButton(
+                                    onClick = { showAll = true },
+                                    shapes = ButtonDefaults.shapes(),
+                                    contentPadding = PaddingValues(start = 14.dp, top = 8.dp, end = 10.dp, bottom = 8.dp),
+                                    modifier = Modifier.semantics { contentDescription = viewAllLabel },
+                                ) {
+                                    Text(
+                                        text = strings.viewAll,
+                                        style = MaterialTheme.typography.labelLargeEmphasized,
+                                        maxLines = 1,
+                                        modifier = Modifier.clearAndSetSemantics {},
+                                    )
+                                    Spacer(Modifier.size(4.dp))
+                                    Icon(
+                                        imageVector = AppIcons.KeyboardArrowRight,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(ButtonDefaults.IconSize),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else null
+                ExpressiveSectionTitle(text = title, modifier = foreground, action = headerAction)
                 if (isFromCache) {
                     ExpressiveCacheHint(isRefreshing = isRefreshing, modifier = foreground)
                 }
@@ -516,6 +554,7 @@ private fun HomePlaylists(
         },
     ) { index, mask, height ->
         val item = items[index]
+        val playCountLabel = item.playcount.takeIf { it > 0 }?.let(::compactCount)
         HomeGalleryCard(
             index = index,
             itemKey = item.id.toString(),
@@ -524,14 +563,10 @@ private fun HomePlaylists(
             height = height,
             cover = item.picUrl,
             title = item.name.ifBlank { strings.untitledPlaylist },
+            badgeText = playCountLabel,
+            badgeAccessibilityText = playCountLabel?.let { strings.playlistPlays(it) },
             onClick = { onOpenPlaylist(item.id) },
         )
-    }
-    if (showItems) {
-        TextButton(onClick = { showAll = true }, modifier = foreground) {
-            Text(strings.viewAllRecommendedPlaylists)
-            Icon(AppIcons.KeyboardArrowRight, contentDescription = null)
-        }
     }
     if (showItems && showAll) {
         RecommendedPlaylistsDialog(
@@ -546,6 +581,7 @@ private fun HomePlaylists(
 }
 
 /** A vertical equivalent of the gallery without a new navigation destination or duplicate data. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun RecommendedPlaylistsDialog(
     items: List<RecommendResourceRecommend>,
@@ -565,28 +601,50 @@ private fun RecommendedPlaylistsDialog(
                 LazyColumn(
                     modifier = Modifier.weight(1f, fill = false),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(ExpressiveLayout.ConnectedItemGap),
                 ) {
-                    items(items) { item ->
-                        Surface(
+                    itemsIndexed(items, key = { _, item -> item.id }) { index, item ->
+                        val interactionSource = remember { MutableInteractionSource() }
+                        val playCountLabel = item.playcount.takeIf { it > 0 }?.let(::compactCount)
+                        SegmentedListItem(
                             onClick = { onSelect(item.id) },
-                            shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth().semantics { role = Role.Button },
-                        ) {
-                            Row(
-                                Modifier.heightIn(min = 56.dp).padding(8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
+                            shapes = ListItemDefaults.segmentedShapes(index, items.size),
+                            colors = ListItemDefaults.segmentedColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                            ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            interactionSource = interactionSource,
+                            modifier = Modifier.fillMaxWidth(),
+                            leadingContent = {
                                 ExpressiveArtwork(
                                     model = item.picUrl,
                                     contentDescription = null,
-                                    modifier = Modifier.size(40.dp),
+                                    modifier = Modifier.size(44.dp),
+                                    shape = MaterialTheme.shapes.small,
+                                    pressInteractionSource = interactionSource,
                                     placeholderIcon = AppIcons.QueueMusic,
                                 )
-                                Text(item.name.ifBlank { strings.untitledPlaylist }, style = MaterialTheme.typography.titleSmall)
-                            }
+                            },
+                            supportingContent = playCountLabel?.let { count ->
+                                {
+                                    Text(
+                                        text = strings.playlistPlays(count),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            },
+                            trailingContent = {
+                                Icon(AppIcons.KeyboardArrowRight, contentDescription = null)
+                            },
+                        ) {
+                            Text(
+                                text = item.name.ifBlank { strings.untitledPlaylist },
+                                style = MaterialTheme.typography.titleSmallEmphasized,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
