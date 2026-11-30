@@ -25,18 +25,24 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -60,9 +66,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import com.leejlredstar.redefinencm.kmp.ui.icon.AppIcons
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -396,12 +404,13 @@ fun App() {
 }
 
 /**
- * Expressive navigation affordance for the floating toolbar.
+ * Expressive navigation affordance for the floating capsule dock.
  *
- * Uses [ToggleButton] instead of a plain icon button so selection carries Material's own shape
- * morph: the silhouette relaxes between round and squared as the item becomes checked. The morph
- * takes the place of the pill indicator a `NavigationBarItem` draws behind the icon, and the
- * labels stay visible when they fit; selection supplies the label on narrower touch layouts.
+ * Uses [ToggleButton] inside the pill-shaped [HorizontalFloatingToolbar], with [CircleShape]
+ * across resting, pressed, and checked states so the item stays concentrically rounded
+ * (`32dp` outer radius − `8dp` toolbar padding = `24dp` inner capsule radius at `48dp` item
+ * height) instead of morphing into a square corner. Tactile press bounce and label expansion use
+ * the theme's expressive spatial and effects springs.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -410,11 +419,27 @@ private fun ExpressiveNavToggle(
     icon: ImageVector,
     selected: Boolean,
     showLabel: Boolean,
+    reducedMotion: Boolean,
     onSelect: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val motion = MaterialTheme.motionScheme
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed && !reducedMotion) 0.94f else 1f,
+        animationSpec = if (reducedMotion) snap() else motion.fastSpatialSpec(),
+        label = "navTogglePressScale",
+    )
+    // 12dp horizontal padding around a 24dp icon yields a 48x48dp circle when collapsed;
+    // expanding to 16dp balances the wider capsule pill once the label is visible.
+    val horizontalPadding by animateDpAsState(
+        targetValue = if (showLabel) 16.dp else 12.dp,
+        animationSpec = if (reducedMotion) snap() else motion.fastSpatialSpec(),
+        label = "navToggleHorizontalPadding",
+    )
     // A ToggleButton says "checkbox, not checked" to a screen reader, and picking the current
-    // tab sounded like unchecking it. The button keeps its look and morph; what is announced is
+    // tab sounded like unchecking it. The button keeps its capsule feel; what is announced is
     // a tab, selected or not, named by its label.
     Box(
         Modifier.navigationTabSemantics(label, selected, onSelect),
@@ -422,16 +447,41 @@ private fun ExpressiveNavToggle(
         ToggleButton(
             checked = selected,
             onCheckedChange = { onSelect() },
-            shapes = ToggleButtonDefaults.shapes(),
+            modifier = Modifier
+                .heightIn(min = ExpressiveLayout.MinimumTouchTarget)
+                .graphicsLayer {
+                    scaleX = pressScale
+                    scaleY = pressScale
+                },
+            shapes = ToggleButtonDefaults.shapes(
+                shape = CircleShape,
+                pressedShape = CircleShape,
+                checkedShape = CircleShape,
+            ),
             colors = ToggleButtonDefaults.toggleButtonColors(
                 containerColor = Color.Transparent,
                 contentColor = scheme.onSurfaceVariant,
                 checkedContainerColor = scheme.secondaryContainer,
                 checkedContentColor = scheme.onSecondaryContainer,
             ),
+            contentPadding = PaddingValues(
+                horizontal = horizontalPadding.coerceAtLeast(8.dp),
+                vertical = 10.dp,
+            ),
+            interactionSource = interactionSource,
         ) {
             Icon(icon, contentDescription = null)
-            if (showLabel) {
+            AnimatedVisibility(
+                visible = showLabel,
+                enter = if (reducedMotion) EnterTransition.None else expandHorizontally(
+                    animationSpec = motion.fastSpatialSpec(),
+                    expandFrom = Alignment.Start,
+                ) + fadeIn(animationSpec = motion.fastEffectsSpec()),
+                exit = if (reducedMotion) ExitTransition.None else shrinkHorizontally(
+                    animationSpec = motion.fastSpatialSpec(),
+                    shrinkTowards = Alignment.Start,
+                ) + fadeOut(animationSpec = motion.fastEffectsSpec()),
+            ) {
                 Text(
                     text = label,
                     style = if (selected) MaterialTheme.typography.labelLargeEmphasized else MaterialTheme.typography.labelLarge,
@@ -1166,25 +1216,31 @@ private fun AppContent(
                             ) {
                                 val effectiveToolbarWidth = windowWidth / LocalDensity.current.fontScale
                                 val showAllLabels = effectiveToolbarWidth >= 480.dp && !desktopCompact
+                                val singleLabelThreshold = if (desktopCompact) 340.dp else 280.dp
                                 val downloadsActive = desktopCompact && rootDest is RootDest.Pushed && rootDest.dest is PushedDest.Downloads
                                 HorizontalFloatingToolbar(
                                     expanded = true,
                                     // One group of tabs: "tab, 2 of 3" rather than loose buttons.
                                     modifier = Modifier
-                                         .reflowPlacement(navigationMotion, ReflowEntry.TowardEndFromCenter)
-                                         .selectableGroup(),
+                                        .reflowPlacement(navigationMotion, ReflowEntry.TowardEndFromCenter)
+                                        .selectableGroup(),
                                     scrollBehavior = toolbarScrollBehavior,
+                                    shape = CircleShape,
+                                    contentPadding = FloatingToolbarDefaults.ContentPadding,
+                                    expandedShadowElevation = 3.dp,
                                     colors = FloatingToolbarDefaults.standardFloatingToolbarColors(
                                         toolbarContainerColor = scheme.surfaceContainer,
                                         toolbarContentColor = scheme.onSurfaceVariant,
                                     ),
                                 ) {
                                     tabs.forEach { item ->
+                                        val selected = !downloadsActive && currentTab == item.dest
                                         ExpressiveNavToggle(
                                             label = item.label,
                                             icon = item.icon,
-                                            selected = !downloadsActive && currentTab == item.dest,
-                                            showLabel = showAllLabels || (effectiveToolbarWidth >= 280.dp && !downloadsActive && currentTab == item.dest),
+                                            selected = selected,
+                                            showLabel = showAllLabels || (effectiveToolbarWidth >= singleLabelThreshold && selected),
+                                            reducedMotion = reducedMotion,
                                             onSelect = { selectTab(item.dest) },
                                         )
                                     }
@@ -1193,7 +1249,8 @@ private fun AppContent(
                                             label = strings.downloads,
                                             icon = AppIcons.Download,
                                             selected = downloadsActive,
-                                            showLabel = effectiveToolbarWidth >= 280.dp && downloadsActive,
+                                            showLabel = effectiveToolbarWidth >= singleLabelThreshold && downloadsActive,
+                                            reducedMotion = reducedMotion,
                                             onSelect = ::openDownloads,
                                         )
                                     }
