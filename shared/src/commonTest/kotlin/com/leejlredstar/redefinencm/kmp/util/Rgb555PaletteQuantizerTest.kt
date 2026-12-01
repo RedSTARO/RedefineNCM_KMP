@@ -31,6 +31,18 @@ class Rgb555PaletteQuantizerTest {
     }
 
     @Test
+    fun contrastingSwatchRetainsAnIndigoAccentAgainstPlumArtwork() {
+        val plum = 0xFF732952L
+        val indigo = 0xFF3848A0L
+        val pixels = IntArray(64) { if (it < 56) plum.toInt() else indigo.toInt() }
+        assertEquals(indigo, contrastingArtworkSwatch(64, 1, plum) { x, _ -> pixels[x] })
+        assertNull(contrastingArtworkSwatch(64, 1, plum) { x, _ ->
+            if (x == 0) indigo.toInt() else plum.toInt()
+        })
+        assertNull(contrastingArtworkSwatch(64, 1, plum) { _, _ -> 0x008080FF })
+    }
+
+    @Test
     fun transparentPixelsAreIgnored() {
         val pixels = intArrayOf(
             0x7FFF0000,

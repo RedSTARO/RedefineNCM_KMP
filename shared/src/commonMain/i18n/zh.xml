@@ -357,6 +357,7 @@
 
     <!-- ui/amll/NativeAmllScreen.kt -->
     <string name="nowPlayingLyrics">正在播放歌词</string>
+    <string name="lyricsSeekToLine">跳到这一句</string>
     <string name="closeLyrics">收起歌词</string>
     <string name="lyricsUntimedNote">这首歌的歌词没有时间戳，不能随播放滚动</string>
 
@@ -691,6 +692,7 @@
     <string name="playbackSourceFrom">来自{source}</string>
     <string name="songDetails">歌曲详细信息</string>
     <string name="mutedTapToRestoreVolume">已静音 · 点按恢复音量</string>
+    <string name="muteOutputVolume">静音</string>
     <string name="artworkOf">{title} 的封面</string>
     <string name="openLyrics">打开歌词</string>
     <string name="pickSongToStart">从任意列表选一首歌开始</string>

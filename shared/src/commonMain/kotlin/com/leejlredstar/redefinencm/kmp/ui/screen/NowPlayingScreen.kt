@@ -122,10 +122,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.sp
+import com.leejlredstar.amll.compose.nextAmllArtworkUriAfterFailure
+import com.leejlredstar.redefinencm.kmp.ui.adaptive.LocalWindowFold
+import com.leejlredstar.redefinencm.kmp.ui.amll.LandscapeNowPlayingLyrics
+import com.leejlredstar.redefinencm.kmp.ui.theme.DarkColors
+import com.leejlredstar.redefinencm.kmp.ui.theme.buildContentAccentPalette
+import com.leejlredstar.redefinencm.kmp.util.CONTRASTING_ARTWORK_SWATCH
 import com.leejlredstar.redefinencm.kmp.getPlatform
 import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestoreState
 import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackFold
@@ -133,7 +143,6 @@ import com.leejlredstar.redefinencm.kmp.ui.component.ReflowEntry
 import com.leejlredstar.redefinencm.kmp.ui.component.ReflowProgress
 import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackPaneArrangement
 import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackReflowTarget
-import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackViewport
 import com.leejlredstar.redefinencm.kmp.ui.component.hasExpandedPlaybackWidth
 import com.leejlredstar.redefinencm.kmp.ui.component.inPlaybackPane
 import com.leejlredstar.redefinencm.kmp.ui.component.isWidePlaybackViewport
@@ -148,12 +157,9 @@ import com.leejlredstar.redefinencm.kmp.ui.component.reflowScale
  * The Now Playing entry page: what the mini player, the desktop rail and every OS
  * "now playing" request open first.
  *
- * It is the Apple Music layout drawn with Material 3 Expressive: one large artwork whose
- * frame morphs while held and settles smaller while paused, a Black headline, a wavy progress
- * track that ripples only while audio is moving, a wide play/pause toggle that morphs
- * between round and square, and a floating toolbar whose action button is the pair of
- * quotation marks that opens the AMLL lyric page. Nothing here renders lyrics; that is the
- * job of `AmllPlayerScreen`, which this page pushes on top of itself.
+ * Portrait and constrained windows keep the expressive artwork and transport stack. Wider
+ * windows pair a persistent transport deck with an inline, line-timed view of the same lyrics.
+ * The quotation-mark action still opens the dedicated AMLL word-timed page.
  */
 @OptIn(
     ExperimentalMaterial3Api::class,
@@ -224,12 +230,133 @@ fun NowPlayingScreen(
         }
     }
 
-    // The bars sit on the top of the cover-tinted gradient, which can be light in a dark theme.
-    DeclareSystemBarBackground(dark = palette.pageStart.luminance() < 0.5f)
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxSize()
-            .drawWithCache {
+    BoxWithConstraints(Modifier.fillMaxSize().semantics { contentDescription = strings.nowPlaying }) {
+        val wideWindow = isWidePlaybackViewport(maxWidth, maxHeight)
+        val density = LocalDensity.current
+        val direction = LocalLayoutDirection.current
+        val safeInsets = if (android) WindowInsets.playbackSafeContent else WindowInsets.safeDrawing
+        val left = safeInsets.getLeft(density, direction).coerceAtMost(constraints.maxWidth)
+        val top = safeInsets.getTop(density).coerceAtMost(constraints.maxHeight)
+        val safePane = IntRect(
+            left, top,
+            (constraints.maxWidth - safeInsets.getRight(density, direction)).coerceAtLeast(left),
+            (constraints.maxHeight - safeInsets.getBottom(density)).coerceAtLeast(top),
+        )
+        val full = IntRect(0, 0, safePane.width, safePane.height)
+        val fold = LocalWindowFold.current.takeIf { android }?.let { PlaybackFold(it, IntOffset(left, top)) }
+        val landscape = landscapePlayerPanes(full, density, fold, wideWindow)
+        val (artPane, controlPane) = nowPlayingPanes(full, density, fold, wideWindow)
+        val layout = nowPlayingReflowLayout(full, artPane, controlPane, density)
+        val reflow = rememberPlaybackReflow(
+            enabled = android,
+            target = if (controlPane.isEmpty) null else PlaybackReflowTarget(
+                full, fold?.placementIn(full), layout.copy(landscapeLyrics = landscape != null),
+                hasExpandedPlaybackWidth(with(density) { full.width.toDp() }),
+            ),
+            reducedMotion = reducedMotion,
+        )
+        val onQueue = {
+            viewModel.onPlaylistClick()
+            sheets.openQueue()
+        }
+        val onDetails = { wikiMediaId = media?.id }
+        if (landscape != null) {
+            DeclareSystemBarBackground(dark = true)
+            val localMedia by viewModel.currentMedia.collectAsState()
+            val deckMedia = localMedia?.takeIf { it.id == media?.id } ?: media
+            val artworkUri = deckMedia?.artworkUri
+            val fallback = deckMedia?.takeIf { it.artworkUri != media?.artworkUri }?.let { media?.artworkUri }
+            val deckAccent = if (artworkUri == media?.artworkUri) {
+                artworkAccent
+            } else {
+                rememberArtworkAccent(artworkUri, accent, onAccentColor = onAccentColor)
+            }
+            val contrasting = rememberArtworkAccent(
+                requestKey = artworkUri,
+                fallback = deckAccent.color,
+                preferStyle = CONTRASTING_ARTWORK_SWATCH,
+            )
+            val backdrop = remember(deckAccent.color, contrasting.color) {
+                landscapeBackdropColors(deckAccent.color, contrasting.color)
+            }
+            val outgoingBackdrop = remember(blendKey) { backdrop }
+            val incomingContrast = rememberArtworkAccent(
+                requestKey = visual?.incoming?.artworkUri,
+                fallback = incomingAccent.color,
+                preferStyle = CONTRASTING_ARTWORK_SWATCH,
+            )
+            val incomingBackdrop = remember(incomingAccent.color, incomingContrast.color) {
+                landscapeBackdropColors(incomingAccent.color, incomingContrast.color)
+            }
+            val darkPalette = remember(deckAccent.color) { buildContentAccentPalette(deckAccent.color, DarkColors) }
+            var previousVolume by rememberSaveable { mutableStateOf(1f) }
+            val changeVolume: (Float) -> Unit = { volume ->
+                if (volume <= 0.001f && outputVolume > 0.001f) previousVolume = outputVolume
+                player.setVolume(volume)
+            }
+            // Background covers the window; only the deck and lyric column take the safe insets.
+            Box(Modifier.matchParentSize().landscapeBackdrop(backdrop, outgoingBackdrop, incomingBackdrop, visual))
+            Box(Modifier.inPlaybackPane(safePane)) {
+                LandscapeNowPlayingLayout(
+                    panes = landscape,
+                    onBack = onBack,
+                    onOpenLyrics = onOpenLyrics,
+                    onOpenQueue = onQueue,
+                    hasMedia = nowPlaying.hasMedia,
+                    artwork = { modifier ->
+                        NowPlayingArtwork(
+                            media = deckMedia,
+                            isPlaying = nowPlaying.isPlaying,
+                            visual = visual,
+                            palette = darkPalette,
+                            reducedMotion = reducedMotion,
+                            onArtworkLoaded = { image ->
+                                deckAccent.extract(image)
+                                contrasting.extract(image)
+                            },
+                            onIncomingArtworkLoaded = { image ->
+                                incomingAccent.extract(image)
+                                incomingContrast.extract(image)
+                            },
+                            onOpenLyrics = onOpenLyrics,
+                            modifier = modifier.reflowScale(reflow, start = 0.92f),
+                            landscape = true,
+                            fallbackArtworkUri = fallback,
+                        )
+                    },
+                    controls = { scale, short, thumbnail ->
+                        LandscapeTrackControls(
+                            state = nowPlaying,
+                            scale = scale,
+                            short = short,
+                            onSeek = { position -> if (player.currentMedia.value?.id == media?.id) player.seekTo(position) },
+                            onPrevious = player::seekToPrevious,
+                            onPlayPause = player::togglePlayPause,
+                            onNext = player::seekToNext,
+                            onShuffle = viewModel::onShuffleClick,
+                            onFavorite = viewModel::onFavClick,
+                            onDetails = onDetails,
+                            onComments = sheets::openComments,
+                            thumbnail = thumbnail,
+                            title = { textScale, modifier ->
+                                LandscapeTrackTitle(deckMedia, reducedMotion, textScale, modifier)
+                            },
+                        )
+                    },
+                    volume = { LandscapeVolumeRow(outputVolume, changeVolume, it) },
+                    mute = {
+                        LandscapeMuteButton(outputVolume) {
+                            changeVolume(if (outputVolume <= 0.001f) previousVolume else 0f)
+                        }
+                    },
+                    lyrics = { fontSize, modifier ->
+                        LandscapeNowPlayingLyrics(viewModel, media?.id, reducedMotion, fontSize, modifier)
+                    },
+                )
+            }
+        } else {
+            DeclareSystemBarBackground(dark = palette.pageStart.luminance() < 0.5f)
+            Box(Modifier.matchParentSize().drawWithCache {
                 // Read at draw time, so a blend repaints the page without recomposing it.
                 val weight = visual?.weight
                 val from = if (weight == null) palette else startPalette
@@ -241,138 +368,133 @@ fun NowPlayingScreen(
                     lerp(from.pageEnd, to.pageEnd, t),
                 ))
                 onDrawBehind { drawRect(background) }
-            }
-            .semantics { contentDescription = strings.nowPlaying },
-    ) {
-        val artwork: @Composable (Modifier) -> Unit = { modifier ->
-            NowPlayingArtwork(
-                media = media,
-                isPlaying = nowPlaying.isPlaying,
-                visual = visual,
-                palette = palette,
-                reducedMotion = reducedMotion,
-                onArtworkLoaded = extractAccent,
-                onIncomingArtworkLoaded = incomingAccent.extract,
-                onOpenLyrics = { if (nowPlaying.hasMedia) onOpenLyrics() },
-                modifier = modifier,
-            )
-        }
-        val header: @Composable (Modifier, Boolean) -> Unit = { modifier, tight ->
-            NowPlayingTopBar(
-                palette = palette,
-                source = playbackSource?.text,
-                wikiEnabled = nowPlaying.hasMedia,
-                onBack = onBack,
-                onOpenDetails = { wikiMediaId = media?.id },
-                tight = tight,
-                modifier = modifier,
-            )
-        }
-        val controls: @Composable (Boolean, Boolean, ReflowProgress?) -> Unit = { short, tight, reflow ->
-            NowPlayingTitle(
-                media = media,
-                isFavorite = nowPlaying.isFavorite,
-                canFavorite = nowPlaying.canFavorite,
-                reducedMotion = reducedMotion,
-                palette = palette,
-                onFavorite = viewModel::onFavClick,
-                tight = tight,
-            )
-            Spacer(Modifier.height(if (tight) 4.dp else 20.dp))
-            NowPlayingProgress(
-                nowPlaying = nowPlaying,
-                palette = palette,
-                reducedMotion = reducedMotion,
-                transitionKind = visual?.kind,
-                onSeek = player::seekTo,
-            )
-            if (outputVolume <= 0.001f && nowPlaying.hasMedia) {
-                MutedChip(palette = palette, onUnmute = { player.setVolume(0.5f) })
-            }
-            Spacer(Modifier.height(if (tight) 4.dp else 20.dp))
-            NowPlayingTransport(
-                isPlaying = nowPlaying.isPlaying,
-                hasMedia = nowPlaying.hasMedia,
-                compact = short,
-                tight = tight,
-                palette = palette,
-                onPrevious = player::seekToPrevious,
-                onPlayPause = player::togglePlayPause,
-                onNext = player::seekToNext,
-                reflow = reflow,
-            )
-        }
-        val toolbar: @Composable (Boolean) -> Unit = { tight ->
-            NowPlayingToolbar(
-                shuffleEnabled = nowPlaying.shuffleEnabled,
-                hasMedia = nowPlaying.hasMedia,
-                palette = palette,
-                onShuffle = { enabled -> viewModel.onShuffleClick(enabled) },
-                onQueue = {
-                    viewModel.onPlaylistClick()
-                    sheets.openQueue()
-                },
-                onComments = sheets::openComments,
-                commentsEnabled = nowPlaying.canComment,
-                onLyrics = onOpenLyrics,
-                tight = tight,
-            )
-        }
-        if (android) {
-            val wideWindow = isWidePlaybackViewport(maxWidth, maxHeight)
-            PlaybackViewport(Modifier.fillMaxSize(), safeInsets = WindowInsets.playbackSafeContent) { fold ->
-                AdaptiveNowPlayingLayout(
-                    fold, wideWindow, reducedMotion, controlsScroll, artwork, header, controls, toolbar,
+            })
+            val artwork: @Composable (Modifier) -> Unit = { modifier ->
+                NowPlayingArtwork(
+                    media = media,
+                    isPlaying = nowPlaying.isPlaying,
+                    visual = visual,
+                    palette = palette,
+                    reducedMotion = reducedMotion,
+                    onArtworkLoaded = extractAccent,
+                    onIncomingArtworkLoaded = incomingAccent.extract,
+                    onOpenLyrics = { if (nowPlaying.hasMedia) onOpenLyrics() },
+                    modifier = modifier,
                 )
             }
-        } else {
-            BoxWithConstraints(
-                Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(horizontal = ExpressiveLayout.PageHorizontalPadding),
-            ) {
-                val viewportHeight = maxHeight
-                if (maxWidth > viewportHeight && maxWidth >= 600.dp) {
-                    Row(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            modifier = Modifier.weight(1f).fillMaxHeight().padding(vertical = 56.dp),
-                            contentAlignment = Alignment.Center,
+            val header: @Composable (Modifier, Boolean) -> Unit = { modifier, tight ->
+                NowPlayingTopBar(
+                    palette = palette,
+                    source = playbackSource?.text,
+                    wikiEnabled = nowPlaying.hasMedia,
+                    onBack = onBack,
+                    onOpenDetails = onDetails,
+                    tight = tight,
+                    modifier = modifier,
+                )
+            }
+            val controls: @Composable (Boolean, Boolean, ReflowProgress?) -> Unit = { short, tight, reflow ->
+                NowPlayingTitle(
+                    media = media,
+                    isFavorite = nowPlaying.isFavorite,
+                    canFavorite = nowPlaying.canFavorite,
+                    reducedMotion = reducedMotion,
+                    palette = palette,
+                    onFavorite = viewModel::onFavClick,
+                    tight = tight,
+                )
+                Spacer(Modifier.height(if (tight) 4.dp else 20.dp))
+                NowPlayingProgress(
+                    nowPlaying = nowPlaying,
+                    palette = palette,
+                    reducedMotion = reducedMotion,
+                    transitionKind = visual?.kind,
+                    onSeek = player::seekTo,
+                )
+                if (outputVolume <= 0.001f && nowPlaying.hasMedia) {
+                    MutedChip(palette = palette, onUnmute = { player.setVolume(0.5f) })
+                }
+                Spacer(Modifier.height(if (tight) 4.dp else 20.dp))
+                NowPlayingTransport(
+                    isPlaying = nowPlaying.isPlaying,
+                    hasMedia = nowPlaying.hasMedia,
+                    compact = short,
+                    tight = tight,
+                    palette = palette,
+                    onPrevious = player::seekToPrevious,
+                    onPlayPause = player::togglePlayPause,
+                    onNext = player::seekToNext,
+                    reflow = reflow,
+                )
+            }
+            val toolbar: @Composable (Boolean) -> Unit = { tight ->
+                NowPlayingToolbar(
+                    shuffleEnabled = nowPlaying.shuffleEnabled,
+                    hasMedia = nowPlaying.hasMedia,
+                    palette = palette,
+                    onShuffle = { enabled -> viewModel.onShuffleClick(enabled) },
+                    onQueue = onQueue,
+                    onComments = sheets::openComments,
+                    commentsEnabled = nowPlaying.canComment,
+                    onLyrics = onOpenLyrics,
+                    tight = tight,
+                )
+            }
+            if (android) {
+                if (!controlPane.isEmpty) {
+                    Box(Modifier.inPlaybackPane(safePane)) {
+                        AdaptiveNowPlayingLayout(artPane, controlPane, layout, reflow, controlsScroll, artwork, header, controls, toolbar)
+                    }
+                }
+            } else {
+                BoxWithConstraints(
+                    Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(horizontal = ExpressiveLayout.PageHorizontalPadding),
+                ) {
+                    val viewportHeight = maxHeight
+                    if (maxWidth > viewportHeight && maxWidth >= 600.dp) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            artwork(Modifier.widthIn(max = 520.dp).fillMaxWidth())
+                            Box(
+                                modifier = Modifier.weight(1f).fillMaxHeight().padding(vertical = 56.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                artwork(Modifier.widthIn(max = 520.dp).fillMaxWidth())
+                            }
+                            Spacer(Modifier.width(32.dp))
+                            val tight = viewportHeight < 420.dp
+                            val short = viewportHeight < 600.dp
+                            NowPlayingControlsPane(
+                                modifier = Modifier.weight(1f).fillMaxHeight()
+                                    .padding(end = ExpressiveLayout.PageHorizontalPadding),
+                                tight = tight,
+                                headerInScroll = viewportHeight < 144.dp,
+                                scroll = controlsScroll,
+                                header = header,
+                                artwork = null,
+                            ) {
+                                controls(short, tight, null)
+                                Spacer(Modifier.height(if (tight) 4.dp else 28.dp))
+                                toolbar(tight)
+                            }
                         }
-                        Spacer(Modifier.width(32.dp))
-                        val tight = viewportHeight < 420.dp
-                        val short = viewportHeight < 600.dp
+                    } else {
+                        val tight = maxHeight < 420.dp || maxWidth < 300.dp
+                        val short = maxHeight < 600.dp
                         NowPlayingControlsPane(
-                            modifier = Modifier.weight(1f).fillMaxHeight()
-                                .padding(end = ExpressiveLayout.PageHorizontalPadding),
+                            modifier = Modifier.fillMaxSize(),
                             tight = tight,
-                            headerInScroll = viewportHeight < 144.dp,
+                            headerInScroll = maxHeight < 144.dp,
                             scroll = controlsScroll,
                             header = header,
-                            artwork = null,
+                            artwork = { artwork(Modifier.fillMaxSize()) },
                         ) {
                             controls(short, tight, null)
                             Spacer(Modifier.height(if (tight) 4.dp else 28.dp))
                             toolbar(tight)
                         }
-                    }
-                } else {
-                    val tight = maxHeight < 420.dp || maxWidth < 300.dp
-                    val short = maxHeight < 600.dp
-                    NowPlayingControlsPane(
-                        modifier = Modifier.fillMaxSize(),
-                        tight = tight,
-                        headerInScroll = maxHeight < 144.dp,
-                        scroll = controlsScroll,
-                        header = header,
-                        artwork = { artwork(Modifier.fillMaxSize()) },
-                    ) {
-                        controls(short, tight, null)
-                        Spacer(Modifier.height(if (tight) 4.dp else 28.dp))
-                        toolbar(tight)
                     }
                 }
             }
@@ -423,59 +545,45 @@ internal data class NowPlayingReflowLayout(
     val shortTransport: Boolean,
     val headerInScroll: Boolean,
     val narrowMargins: Boolean,
+    val landscapeLyrics: Boolean = false,
 )
 
 /** A short control pane scrolls instead of shrinking touch targets or clipping the action row. */
 @Composable
 private fun AdaptiveNowPlayingLayout(
-    fold: PlaybackFold?,
-    wideWindow: Boolean,
-    reducedMotion: Boolean,
+    artPane: IntRect?,
+    controlPane: IntRect,
+    layout: NowPlayingReflowLayout,
+    reflow: ReflowProgress?,
     scroll: ScrollState,
     artwork: @Composable (Modifier) -> Unit,
     header: @Composable (Modifier, Boolean) -> Unit,
     controls: @Composable (short: Boolean, tight: Boolean, reflow: ReflowProgress?) -> Unit,
     toolbar: @Composable (tight: Boolean) -> Unit,
 ) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val density = LocalDensity.current
-        val full = IntRect(0, 0, constraints.maxWidth, constraints.maxHeight)
-        val (artPane, controlPane) = nowPlayingPanes(full, density, fold, wideWindow)
-        val layout = nowPlayingReflowLayout(full, artPane, controlPane, density)
-        val expandedWidth = hasExpandedPlaybackWidth(maxWidth)
-        val hasSpace = controlPane.width > 0 && controlPane.height > 0
-        val reflow = rememberPlaybackReflow(
-            enabled = true,
-            target = if (hasSpace) PlaybackReflowTarget(
-                full, fold?.placementIn(full), layout, expandedWidth,
-            ) else null,
-            reducedMotion = reducedMotion,
-        )
-        if (!hasSpace) return@BoxWithConstraints
-        if (artPane != null) {
-            Box(
-                Modifier.inPlaybackPane(artPane).padding(horizontal = 12.dp, vertical = 8.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                artwork(Modifier.widthIn(max = 520.dp).reflowScale(reflow, start = 0.92f))
-            }
-        }
-        val tight = layout.tightControls
-        val sidePadding = if (layout.narrowMargins) 8.dp else ExpressiveLayout.PageHorizontalPadding
-        NowPlayingControlsPane(
-            modifier = Modifier.inPlaybackPane(controlPane).padding(horizontal = sidePadding),
-            tight = tight,
-            headerInScroll = layout.headerInScroll,
-            scroll = scroll,
-            header = header,
-            artwork = if (layout.showInlineArtwork) {
-                { artwork(Modifier.fillMaxSize().reflowScale(reflow, start = 0.92f)) }
-            } else null,
+    if (artPane != null) {
+        Box(
+            Modifier.inPlaybackPane(artPane).padding(horizontal = 12.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            controls(layout.shortTransport, tight, reflow)
-            Spacer(Modifier.height(if (tight) 4.dp else 28.dp))
-            toolbar(tight)
+            artwork(Modifier.widthIn(max = 520.dp).reflowScale(reflow, start = 0.92f))
         }
+    }
+    val tight = layout.tightControls
+    val sidePadding = if (layout.narrowMargins) 8.dp else ExpressiveLayout.PageHorizontalPadding
+    NowPlayingControlsPane(
+        modifier = Modifier.inPlaybackPane(controlPane).padding(horizontal = sidePadding),
+        tight = tight,
+        headerInScroll = layout.headerInScroll,
+        scroll = scroll,
+        header = header,
+        artwork = if (layout.showInlineArtwork) {
+            { artwork(Modifier.fillMaxSize().reflowScale(reflow, start = 0.92f)) }
+        } else null,
+    ) {
+        controls(layout.shortTransport, tight, reflow)
+        Spacer(Modifier.height(if (tight) 4.dp else 28.dp))
+        toolbar(tight)
     }
 }
 
@@ -709,15 +817,21 @@ private fun NowPlayingArtwork(
     onIncomingArtworkLoaded: (coil3.Image) -> Unit,
     onOpenLyrics: () -> Unit,
     modifier: Modifier = Modifier,
+    landscape: Boolean = false,
+    fallbackArtworkUri: String? = null,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
-    val restingScale = if (isPlaying || media == null) 1f else 0.86f
+    val restingScale = when {
+        isPlaying || media == null || (landscape && reducedMotion) -> 1f
+        landscape -> 0.96f
+        else -> 0.86f
+    }
     val scale by animateFloatAsState(
         targetValue = restingScale,
         animationSpec = if (reducedMotion) snap() else MaterialTheme.motionScheme.slowSpatialSpec(),
         label = "nowPlayingArtworkScale",
     )
-    val frameShape = MaterialTheme.shapes.extraLarge
+    val frameShape = if (landscape) RoundedCornerShape(6.dp) else MaterialTheme.shapes.extraLarge
     TransitionArtworkStack(
         current = media,
         visual = visual,
@@ -753,8 +867,11 @@ private fun NowPlayingArtwork(
                 onClick = onOpenLyrics,
             ),
     ) { layerMedia, layerModifier, imageModifier, onLoaded ->
+        val primary = layerMedia?.artworkUri?.takeIf(String::isNotBlank)
+        val fallback = fallbackArtworkUri.takeIf { layerMedia == media }
+        var shownUri by remember(primary, fallback) { mutableStateOf(primary ?: fallback) }
         ExpressiveArtwork(
-            model = layerMedia?.artworkUri?.takeIf(String::isNotBlank),
+            model = shownUri,
             // Only the current track's cover is described; the other is on its way in or out.
             contentDescription = layerMedia?.takeIf { it.id == media?.id }?.title?.let { strings.artworkOf(it) },
             modifier = Modifier.matchParentSize().then(layerModifier),
@@ -762,8 +879,11 @@ private fun NowPlayingArtwork(
             shape = frameShape,
             containerColor = palette.quietContainer,
             contentColor = palette.onQuietContainer,
-            pressInteractionSource = interactionSource,
+            pressInteractionSource = interactionSource.takeUnless { landscape },
             onImageLoaded = onLoaded,
+            onImageError = {
+                nextAmllArtworkUriAfterFailure(shownUri, primary, fallback)?.let { shownUri = it }
+            },
         )
     }
 }
@@ -811,7 +931,12 @@ private fun NowPlayingTitle(
                             modifier = Modifier.padding(end = 8.dp),
                         )
                     }
-                    NowPlayingCredits(media = track, palette = palette, reducedMotion = reducedMotion)
+                    NowPlayingCredits(
+                        mediaId = track?.id,
+                        artist = track?.artist,
+                        color = palette.secondaryOnPageMiddle,
+                        reducedMotion = reducedMotion,
+                    )
                 }
             }
         }
@@ -838,21 +963,63 @@ private fun NowPlayingTitle(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class)
+@Composable
+private fun LandscapeTrackTitle(media: MediaInfo?, reducedMotion: Boolean, scale: Float, modifier: Modifier) {
+    Crossfade(
+        targetState = media?.let { Triple(it.id, it.title, it.artist) },
+        modifier = modifier,
+        animationSpec = if (reducedMotion) snap() else MaterialTheme.motionScheme.defaultEffectsSpec(),
+        label = "landscapeTrackTitle",
+    ) { track ->
+        Column {
+            Text(
+                text = track?.second?.takeIf(String::isNotBlank) ?: strings.notPlaying,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = (20f * scale).sp, lineHeight = (24f * scale).sp,
+                    fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp,
+                ),
+                color = Color.White,
+                maxLines = 1,
+                overflow = if (reducedMotion) TextOverflow.Ellipsis else TextOverflow.Clip,
+                modifier = if (reducedMotion) Modifier else Modifier.basicMarquee(),
+            )
+            val secondary = Color.White.copy(alpha = 0.78f)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                foreignProviderName(track?.first)?.let { label ->
+                    ProviderBadge(label, secondary, modifier = Modifier.padding(end = 6.dp))
+                }
+                NowPlayingCredits(
+                    mediaId = track?.first,
+                    artist = track?.third,
+                    color = secondary,
+                    reducedMotion = reducedMotion,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = (16f * scale).sp, lineHeight = (20f * scale).sp, letterSpacing = 0.sp,
+                    ),
+                )
+            }
+        }
+    }
+}
+
 /**
  * The artist line, which opens a menu of the song's artists and its album. The player only
  * carries the names, so the ids are looked up from the song when the menu opens.
  */
 @Composable
 private fun NowPlayingCredits(
-    media: MediaInfo?,
-    palette: ContentAccentPalette,
+    mediaId: String?,
+    artist: String?,
+    color: Color,
     reducedMotion: Boolean,
+    style: TextStyle = MaterialTheme.typography.bodyLarge,
     repository: Repository = koinInject(),
     providers: MusicProviderRegistry = koinInject(),
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember(mediaId) { mutableStateOf(false) }
     // Artist and album pages are NetEase's; another provider's names are plain text.
-    val songId = media?.id
+    val songId = mediaId
         ?.takeIf { ProviderCapability.CREDITS in providers.capabilitiesOf(it) }
         ?.toProviderItemIdOrNull()
         ?.neteaseIdOrNull
@@ -861,9 +1028,9 @@ private fun NowPlayingCredits(
     }
     Box {
         Text(
-            text = media?.artist?.takeIf(String::isNotBlank) ?: strings.pickSongToStart,
-            style = MaterialTheme.typography.bodyLarge,
-            color = palette.secondaryOnPageMiddle,
+            text = artist?.takeIf(String::isNotBlank) ?: strings.pickSongToStart,
+            style = style,
+            color = color,
             maxLines = 1,
             overflow = if (reducedMotion) TextOverflow.Ellipsis else TextOverflow.Clip,
             modifier = Modifier

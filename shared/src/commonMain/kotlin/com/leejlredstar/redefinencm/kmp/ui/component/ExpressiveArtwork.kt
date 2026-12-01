@@ -31,7 +31,8 @@ import com.leejlredstar.redefinencm.kmp.ui.icon.AppIcons
  * that are not interactive keep a plain rectangle and pay nothing for the morph path.
  *
  * [imageModifier] applies to the image inside the frame, so it can move or soften the picture
- * while the frame and its clip stay put.
+ * while the frame and its clip stay put. A caller with another artwork URI can switch to it from
+ * [onImageError]; otherwise the placeholder stays visible.
  */
 @Composable
 fun ExpressiveArtwork(
@@ -47,6 +48,7 @@ fun ExpressiveArtwork(
     morphPair: ExpressiveMorphPair = ExpressiveMorphPair.ArtworkBloom,
     onImageLoaded: (Image) -> Unit = {},
     imageModifier: Modifier = Modifier,
+    onImageError: (() -> Unit)? = null,
 ) {
     val morphProgress = pressInteractionSource?.let { rememberPressMorphProgress(it) }
     val resolvedShape = if (morphProgress != null) {
@@ -75,6 +77,7 @@ fun ExpressiveArtwork(
                 contentScale = contentScale,
                 modifier = Modifier.fillMaxSize().then(imageModifier),
                 onSuccess = { state -> onImageLoaded(state.result.image) },
+                onError = onImageError?.let { callback -> { _ -> callback() } },
             )
         }
     }

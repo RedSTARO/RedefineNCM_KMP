@@ -95,6 +95,7 @@ class ArtworkAccent internal constructor(
  *   accent to a parent.
  * @param scheme the scheme the palette is derived against. Pass a fixed one for a surface that
  *   does not follow the app theme.
+ * @param preferStyle which cover swatch the extractor prefers, as in [rememberThemeColorExtractor].
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -106,12 +107,13 @@ fun rememberArtworkAccent(
     label: String = "artworkAccent",
     scheme: ColorScheme = MaterialTheme.colorScheme,
     onAccentColor: ((Color) -> Unit)? = null,
+    preferStyle: Int = 1,
 ): ArtworkAccent {
     // A theme animation changes fallback every frame. Only a different image invalidates an
     // extraction; until that image loads, follow the current fallback without storing it.
     var raw by remember(requestKey) { mutableStateOf<Color?>(null) }
     val latestOnAccentColor = rememberUpdatedState(onAccentColor)
-    val extract = rememberThemeColorExtractor(requestKey) { extracted ->
+    val extract = rememberThemeColorExtractor(requestKey, preferStyle) { extracted ->
         raw = extracted
         latestOnAccentColor.value?.invoke(extracted)
     }

@@ -957,22 +957,21 @@ the credentials stay in the settings store rather than moving to the Keychain.
 
 Playback has two stacked full-screen surfaces and one lyric renderer. `MiniNowPlayingBar`, the
 Desktop rail's now-playing action, and OS/deep-link now-playing requests open
-`PushedDest.NowPlaying` → `ui/screen/NowPlayingScreen.kt`: the Apple-Music-shaped entry page
-(artwork, title, wavy seek track, transport, floating toolbar). Its toolbar action button —
-the English quotation marks, `AppIcons.FormatQuote` — pushes `PushedDest.FullLyric` →
-`AmllPlayerScreen` → `NativeAmllScreen`, which renders lyrics on every platform. Back from the
-lyric page returns to Now Playing; back from Now Playing returns to the app. Both surfaces are
-`focusOrPush` destinations, hide the mini player, rise as one sheet over the tabs and cross-fade
-between each other (`isPlayerSurface` in `App.kt`). On Android, the player is a separate
-full-window layer, never a child of the outgoing browse rail, dock, or hinge pane. Its first
-layout projects the fold from the safe insets, independent of the sheet's visual offset.
-There is no renderer preference to resolve.
-Do not add lyric rendering to the Now Playing page, and do not route any entry point straight
-to the lyric page. The desktop player bar's quotation-mark button is a shortcut through Now
-Playing, not around it: it opens Now Playing and the lyric page over it in one step, so Back
-returns to Now Playing (decided 2026-10-21).
+`PushedDest.NowPlaying` → `ui/screen/NowPlayingScreen.kt`. Portrait and constrained windows
+keep the expressive artwork, wavy seek track and floating toolbar. Wide landscape uses an
+edge-to-edge artwork palette, a permanent transport deck on the left and synchronized line
+lyrics on the right. The lines share the full-lyric page's media-scoped AMLL document without
+requesting lyrics independently. The lyrics shortcut pushes `PushedDest.FullLyric` →
+`AmllPlayerScreen` → `NativeAmllScreen`, the dedicated word-timed page. Back returns from lyrics
+to Now Playing and from Now Playing to the app. Both are `focusOrPush` destinations that hide
+the mini player, rise over the tabs and cross-fade between each other (`isPlayerSurface` in
+`App.kt`). The desktop rail is out of view in landscape Now Playing. On Android, the player is
+a separate full-window layer; it projects the fold from the safe insets before the first draw,
+independent of the sheet's visual offset. There is no renderer preference to resolve. The desktop
+player bar's quotation-mark shortcut opens the lyric page over Now Playing so Back still
+returns to Now Playing.
 
-Song details open from the Info button at the top right of the Now Playing page into
+Song details open from the Info button in portrait or the track's ellipsis menu in landscape into
 `SongWikiDetailsSheet` (the lyric page has had no details button since 8c7ec2e). They request
 `/song/wiki/summary` through `Repository` for the current song and render only the
 `SONG_PLAY_ABOUT_TAB_SONG_BASIC` display fields; recommendation and playlist blocks are
@@ -1244,13 +1243,12 @@ Applies to all platforms, and the original Android repo is kept aligned (goal #3
 - **Use the real Expressive APIs** (`MaterialExpressiveTheme`, motion scheme) provided by the
   pinned `material3` version; custom shapes and page palettes extend that theme rather than
   replacing it.
-- **Playback:** the mini player, Now Playing, and full-screen lyrics use their original
-  presentation with the current artwork/neutral palettes. `PlaybackPresentationTheme` scopes
-  their roomier shapes and heavier type without changing the inherited color scheme or the
-  browsing pages. Keep the circular mini player with its thin progress line, Now Playing's
-  artwork-led layout and quotation-mark lyrics FAB, and the lyric island's connected action
-  group and 3.6-second timeout. Transport buttons still choose their size together; use safe
-  fold panes and scrolling to keep controls reachable.
+- **Playback:** `PlaybackPresentationTheme` scopes roomier shapes and heavier type without
+  changing the inherited scheme or browse pages. Keep the circular mini player, the portrait
+  Now Playing lyrics FAB and the full-screen AMLL island's 3.6-second timeout. Wide Now Playing
+  takes its silhouette from the Apple Music reference: nearly square-edged artwork, slim seek
+  and app-volume rails, unboxed transport glyphs, and an inline lyric column. Both layouts keep
+  transport controls reachable through safe fold panes and scrolling.
 - **Details and tools:** the playlist header confines the local gradient and gives primary
   Play All the leading part of a `SplitButtonLayout`; secondary actions live in its menu. Show
   the current track with a state marker as well as local color. Keep download actions next to

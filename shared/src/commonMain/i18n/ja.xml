@@ -357,6 +357,7 @@
 
     <!-- ui/amll/NativeAmllScreen.kt -->
     <string name="nowPlayingLyrics">再生中の歌詞</string>
+    <string name="lyricsSeekToLine">この歌詞の位置へ移動</string>
     <string name="closeLyrics">歌詞を閉じる</string>
     <string name="lyricsUntimedNote">この曲の歌詞にはタイムスタンプがないため、再生に合わせてスクロールできません</string>
 
@@ -691,6 +692,7 @@
     <string name="playbackSourceFrom">{source}から</string>
     <string name="songDetails">曲の詳細</string>
     <string name="mutedTapToRestoreVolume">ミュート中 · タップして音量を戻す</string>
+    <string name="muteOutputVolume">ミュート</string>
     <string name="artworkOf">{title}のカバー</string>
     <string name="openLyrics">歌詞を開く</string>
     <string name="pickSongToStart">いずれかのリストから曲を選んで始めましょう</string>

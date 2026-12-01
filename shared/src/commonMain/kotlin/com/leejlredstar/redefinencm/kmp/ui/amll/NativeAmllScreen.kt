@@ -56,10 +56,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.leejlredstar.amll.compose.AmllBackground
-import com.leejlredstar.amll.compose.AmllLyricDocument
 import com.leejlredstar.amll.compose.AmllLyricViewport
 import com.leejlredstar.amll.compose.AmllLyricVisualParameters
-import com.leejlredstar.amll.compose.buildAmllLyricDocument
 import com.leejlredstar.amll.compose.calculateAmllLyricVisualParameters
 import com.leejlredstar.amll.compose.rememberReducedMotionEnabled
 import com.leejlredstar.redefinencm.kmp.ui.theme.ContentAccentPalette
@@ -86,7 +84,6 @@ import com.leejlredstar.redefinencm.kmp.ui.component.rememberPlaybackReflow
 import com.leejlredstar.redefinencm.kmp.ui.component.placementIn
 import com.leejlredstar.redefinencm.kmp.ui.component.reflowPlacement
 import com.leejlredstar.redefinencm.kmp.ui.icon.AppIcons
-import com.leejlredstar.redefinencm.kmp.viewmodel.LyricUiState
 import com.leejlredstar.redefinencm.kmp.viewmodel.NowPlayingViewModel
 import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestoreState
 import kotlinx.coroutines.flow.collect
@@ -101,8 +98,6 @@ import androidx.compose.runtime.key
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.material3.MaterialTheme
-import com.leejlredstar.redefinencm.kmp.lyric.LyricCapabilityLevel
-import com.leejlredstar.redefinencm.kmp.viewmodel.lyricCapabilityLevel
 
 /**
  * The Android control island's own timeout, used on every target.
@@ -124,14 +119,6 @@ fun NativeAmllScreen(
     onBack: () -> Unit = {},
     viewModel: NowPlayingViewModel = koinInject(),
 ) {
-    val lyricMap by viewModel.lyricMap.collectAsState()
-    val lyricUiState by viewModel.lyricUiState.collectAsState()
-    val lyricMediaId by viewModel.lyricMediaId.collectAsState()
-    val wordLyricLines by viewModel.wordLyricLines.collectAsState()
-    val rawTranslatedLyric by viewModel.rawTranslatedLyric.collectAsState()
-    val rawRomanLyric by viewModel.rawRomanLyric.collectAsState()
-    val showTranslatedLyric by viewModel.showTranslatedLyric.collectAsState()
-    val showRomanLyric by viewModel.showRomanLyric.collectAsState()
     val currentPosition by viewModel.currentPosition.collectAsState()
     val duration by viewModel.songLength.collectAsState()
     val isPlaying by viewModel.isPlaying.collectAsState()
@@ -141,38 +128,12 @@ fun NativeAmllScreen(
     val dynamicCoverState by viewModel.dynamicCoverUiState.collectAsState()
     val localArtworkActive by viewModel.localArtworkActive.collectAsState()
     val remoteArtworkUri by viewModel.remoteArtworkUri.collectAsState()
-    val untimedLyricLines by viewModel.untimedLyricLines.collectAsState()
+    val (lyricUiState, document, untimedLyricLines) = rememberPlaybackLyrics(viewModel, metadata?.id)
 
     var controllerRevealRequest by remember { mutableIntStateOf(0) }
     val reducedMotion = rememberReducedMotionEnabled()
     val platform = remember { getPlatform() }
 
-
-    val lyricsBelongToCurrentMedia = metadata != null &&
-        metadata?.id == lyricMediaId &&
-        lyricUiState is LyricUiState.Content
-    val document = remember(
-        lyricsBelongToCurrentMedia,
-        lyricMap,
-        wordLyricLines,
-        rawTranslatedLyric,
-        rawRomanLyric,
-        showTranslatedLyric,
-        showRomanLyric,
-    ) {
-        if (lyricsBelongToCurrentMedia) {
-            buildAmllLyricDocument(
-                lyricMap = lyricMap,
-                wordLines = wordLyricLines,
-                translatedLrc = rawTranslatedLyric,
-                romanLrc = rawRomanLyric,
-                showTranslated = showTranslatedLyric,
-                showRoman = showRomanLyric,
-            )
-        } else {
-            AmllLyricDocument(emptyList())
-        }
-    }
     val presentationPosition = rememberPresentationPosition(
         sampledPositionMs = currentPosition,
         durationMs = duration,
@@ -238,9 +199,7 @@ fun NativeAmllScreen(
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val density = LocalDensity.current
                 val full = IntRect(0, 0, constraints.maxWidth, constraints.maxHeight)
-                val untimedLyrics = lyricsBelongToCurrentMedia &&
-                    lyricUiState.lyricCapabilityLevel == LyricCapabilityLevel.UNSYNCED &&
-                    untimedLyricLines.isNotEmpty()
+                val untimedLyrics = untimedLyricLines.isNotEmpty()
                 val hasLyrics = untimedLyrics || (document.lines.isNotEmpty() && metadata != null)
                 val statusBarOverlap = if (safeInsets != null && hasLyrics) {
                     val topObstructions = WindowInsets.displayCutout.union(WindowInsets.captionBar).union(WindowInsets.waterfall)

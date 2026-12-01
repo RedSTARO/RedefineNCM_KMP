@@ -99,7 +99,12 @@ internal fun rgb555ThemeColor(
         2 -> dominant
         else -> muted ?: vibrant ?: dominant
     }
-    return 0xFF000000L or (rgb.toLong() and 0xFFFFFFL)
+    fun opaque(color: Int) = 0xFF000000L or color.toLong()
+    return if (preferStyle == CONTRASTING_ARTWORK_SWATCH) {
+        contrastingArtworkSwatch(width, height, opaque(vibrant ?: muted ?: dominant), argbAt)
+    } else {
+        opaque(rgb)
+    }
 }
 
 private data class Rgb555Swatch(

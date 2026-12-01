@@ -1,4 +1,4 @@
-﻿package com.leejlredstar.redefinencm.kmp.viewmodel
+package com.leejlredstar.redefinencm.kmp.viewmodel
 
 import com.leejlredstar.redefinencm.kmp.i18n.UiText
 import com.leejlredstar.redefinencm.kmp.i18n.strings
@@ -1323,8 +1323,9 @@ class NowPlayingViewModel(
 
     fun onLyricLineClick(mediaId: String?, newPosition: Long) {
         val currentId = currentMedia.value?.id ?: return
-        if (mediaId != null && mediaId != currentId) return
-        if (mediaId != null && lyricMediaId.value != mediaId) return
+        if (mediaId != null && (mediaId != currentId || mediaId != player.currentMedia.value?.id ||
+                mediaId != lyricMediaId.value)
+        ) return
 
         val duration = songLength.value
         val safePosition = if (duration > 0) {

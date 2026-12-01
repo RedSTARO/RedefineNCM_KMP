@@ -357,6 +357,7 @@
 
     <!-- ui/amll/NativeAmllScreen.kt -->
     <string name="nowPlayingLyrics">Now playing lyrics</string>
+    <string name="lyricsSeekToLine">Jump to this lyric</string>
     <string name="closeLyrics">Close lyrics</string>
     <string name="lyricsUntimedNote">This song's lyrics have no timestamps, so they can't scroll with playback</string>
 
@@ -724,6 +725,7 @@
     <string name="playbackSourceFrom">From {source}</string>
     <string name="songDetails">Song details</string>
     <string name="mutedTapToRestoreVolume">Muted · Tap to restore volume</string>
+    <string name="muteOutputVolume">Mute</string>
     <string name="artworkOf">Cover of {title}</string>
     <string name="openLyrics">Open lyrics</string>
     <string name="pickSongToStart">Pick a song from any list to start</string>

@@ -23,24 +23,25 @@ actual fun themeColorFromCoilImage(image: Image, preferStyle: Int): Long? {
 
     val extracted = try {
         val (sampleBitmap, shouldRecycle) = createPaletteSample(sourceBitmap)
-        val palette = try {
-            Palette.from(sampleBitmap).generate()
+        try {
+            val palette = Palette.from(sampleBitmap).generate()
+            val muted = palette.mutedSwatch?.rgb
+            val vibrant = palette.vibrantSwatch?.rgb
+            val dominant = palette.dominantSwatch?.rgb
+            val rgb = when (preferStyle) {
+                1, CONTRASTING_ARTWORK_SWATCH -> vibrant ?: muted ?: dominant
+                2 -> dominant ?: vibrant ?: muted
+                else -> muted ?: vibrant ?: dominant
+            }
+            val opaque = rgb?.let { 0xFF000000L or (it.toLong() and 0xFFFFFF) }
+            if (preferStyle == CONTRASTING_ARTWORK_SWATCH && opaque != null) {
+                contrastingArtworkSwatch(sampleBitmap.width, sampleBitmap.height, opaque, sampleBitmap::getPixel)
+            } else {
+                opaque
+            }
         } finally {
             if (shouldRecycle && !sampleBitmap.isRecycled) sampleBitmap.recycle()
         }
-        val muted = palette.mutedSwatch?.rgb
-        val vibrant = palette.vibrantSwatch?.rgb
-        val dominant = palette.dominantSwatch?.rgb
-        val rgb = when (preferStyle) {
-            1 -> vibrant ?: muted ?: dominant
-            2 -> dominant ?: vibrant ?: muted
-            else -> muted ?: vibrant ?: dominant
-        }
-        if (rgb == null) {
-            cachePaletteResult(sourceBitmap, preferStyle, null)
-            return null
-        }
-        0xFF000000L or (rgb.toLong() and 0xFFFFFF)
     } catch (_: Exception) {
         null
     }

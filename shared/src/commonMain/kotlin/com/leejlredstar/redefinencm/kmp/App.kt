@@ -189,6 +189,7 @@ import com.leejlredstar.redefinencm.kmp.ui.screen.LoginScreen
 import com.leejlredstar.redefinencm.kmp.ui.screen.PlaylistDetailScreen
 import com.leejlredstar.redefinencm.kmp.ui.screen.SearchScreen
 import com.leejlredstar.redefinencm.kmp.ui.screen.NowPlayingScreen
+import com.leejlredstar.redefinencm.kmp.ui.screen.supportsLandscapeNowPlaying
 import com.leejlredstar.redefinencm.kmp.ui.screen.SettingsScreen
 import com.leejlredstar.redefinencm.kmp.ui.screen.SongRecognitionScreen
 import com.leejlredstar.redefinencm.kmp.ui.screen.UserPlaylistScreen
@@ -855,7 +856,11 @@ private fun AppContent(
                     val compactAppBar = platform.isAndroid && windowHeight < CompactAppBarHeightThreshold
                     val desktopMode = desktopLayoutMode(maxWidth, maxHeight)
                     val desktopCompact = platform.isDesktop && desktopMode == DesktopLayoutMode.Compact
-                    val showDesktopRail = platform.isDesktop && !desktopCompact
+                    // The landscape player backdrop spans the desktop window; the browse rail
+                    // stays in place everywhere else, including the separate full-lyric route.
+                    val landscapePlayer = topPage == PushedDest.NowPlaying &&
+                        supportsLandscapeNowPlaying(maxWidth, maxHeight)
+                    val showDesktopRail = platform.isDesktop && !desktopCompact && !landscapePlayer
                     val androidNav = if (platform.isAndroid) androidNavigationLayout(windowWidth, windowHeight) else null
                     val showMobileRail = !platform.isDesktop &&
                         (androidNav == AndroidNavigationLayout.Rail || (androidNav == null && maxWidth >= 600.dp))
