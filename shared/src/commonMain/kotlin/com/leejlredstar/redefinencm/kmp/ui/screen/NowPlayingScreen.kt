@@ -158,8 +158,8 @@ import com.leejlredstar.redefinencm.kmp.ui.component.reflowScale
  * "now playing" request open first.
  *
  * Portrait and constrained windows keep the expressive artwork and transport stack. Wider
- * windows pair a persistent transport deck with an inline, line-timed view of the same lyrics.
- * The quotation-mark action still opens the dedicated AMLL word-timed page.
+ * windows pair a persistent transport deck with the same AMLL viewport used by the dedicated
+ * lyrics page, which still opens from the quotation-mark action.
  */
 @OptIn(
     ExperimentalMaterial3Api::class,
@@ -349,8 +349,15 @@ fun NowPlayingScreen(
                             changeVolume(if (outputVolume <= 0.001f) previousVolume else 0f)
                         }
                     },
-                    lyrics = { fontSize, modifier ->
-                        LandscapeNowPlayingLyrics(viewModel, media?.id, reducedMotion, fontSize, modifier)
+                    lyrics = { modifier ->
+                        LandscapeNowPlayingLyrics(
+                            viewModel = viewModel,
+                            mediaId = media?.id,
+                            androidPresentation = android,
+                            reducedMotion = reducedMotion,
+                            palette = darkPalette,
+                            modifier = modifier,
+                        )
                     },
                 )
             }

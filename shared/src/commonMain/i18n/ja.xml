@@ -357,7 +357,6 @@
 
     <!-- ui/amll/NativeAmllScreen.kt -->
     <string name="nowPlayingLyrics">再生中の歌詞</string>
-    <string name="lyricsSeekToLine">この歌詞の位置へ移動</string>
     <string name="closeLyrics">歌詞を閉じる</string>
     <string name="lyricsUntimedNote">この曲の歌詞にはタイムスタンプがないため、再生に合わせてスクロールできません</string>
 

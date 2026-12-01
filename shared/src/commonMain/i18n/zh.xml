@@ -357,7 +357,6 @@
 
     <!-- ui/amll/NativeAmllScreen.kt -->
     <string name="nowPlayingLyrics">正在播放歌词</string>
-    <string name="lyricsSeekToLine">跳到这一句</string>
     <string name="closeLyrics">收起歌词</string>
     <string name="lyricsUntimedNote">这首歌的歌词没有时间戳，不能随播放滚动</string>
 

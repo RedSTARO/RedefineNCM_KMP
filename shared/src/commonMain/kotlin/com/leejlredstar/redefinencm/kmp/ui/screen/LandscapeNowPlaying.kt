@@ -54,7 +54,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.leejlredstar.redefinencm.kmp.i18n.strings
@@ -87,7 +86,7 @@ internal fun LandscapeNowPlayingLayout(
     controls: @Composable (scale: Float, compact: Boolean, thumbnail: (@Composable () -> Unit)?) -> Unit,
     volume: @Composable (Modifier) -> Unit,
     mute: @Composable () -> Unit,
-    lyrics: @Composable (TextUnit, Modifier) -> Unit,
+    lyrics: @Composable (Modifier) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(modifier.fillMaxSize()) {
@@ -143,10 +142,7 @@ internal fun LandscapeNowPlayingLayout(
         }
         BoxWithConstraints(Modifier.inPlaybackPane(panes.lyrics)) {
             val bottom = (maxHeight * 0.025f).coerceIn(4.dp, 24.dp)
-            lyrics(
-                landscapeLyricFontSize(maxWidth, maxHeight),
-                Modifier.fillMaxSize().padding(bottom = bottom + PlayerButtonSize),
-            )
+            lyrics(Modifier.fillMaxSize().padding(bottom = bottom + PlayerButtonSize))
             Row(Modifier.align(Alignment.BottomEnd).padding(bottom = bottom)) {
                 LandscapeIconButton(
                     icon = LandscapePlayerIcons.Lyrics,

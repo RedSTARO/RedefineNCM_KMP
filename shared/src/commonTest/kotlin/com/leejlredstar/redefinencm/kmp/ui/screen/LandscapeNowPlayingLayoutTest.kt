@@ -27,7 +27,6 @@ class LandscapeNowPlayingLayoutTest {
         assertEquals(20, panes.lyrics.left - panes.deck.right)
         val width = landscapeDeckWidth(panes.deck.width.dp, 768.dp).value
         assertEquals(361f, width, 1f)
-        assertEquals(44f, landscapeLyricFontSize(panes.lyrics.width.dp, 768.dp).value, 1f)
     }
 
     @Test

@@ -357,7 +357,6 @@
 
     <!-- ui/amll/NativeAmllScreen.kt -->
     <string name="nowPlayingLyrics">Now playing lyrics</string>
-    <string name="lyricsSeekToLine">Jump to this lyric</string>
     <string name="closeLyrics">Close lyrics</string>
     <string name="lyricsUntimedNote">This song's lyrics have no timestamps, so they can't scroll with playback</string>
 

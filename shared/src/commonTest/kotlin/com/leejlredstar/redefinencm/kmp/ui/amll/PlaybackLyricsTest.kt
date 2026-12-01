@@ -9,7 +9,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
-class LandscapeNowPlayingLyricsTest {
+class PlaybackLyricsTest {
     @Test
     fun waitingForThePlayerOrLyricsNeverExposesThePreviousTracksPayload() {
         val old = PlaybackLyricInputs(
@@ -57,7 +57,14 @@ class LandscapeNowPlayingLyricsTest {
             state = LyricUiState.Content(3, LyricCapabilityLevel.TTML_FULL),
             lyricMap = mapOf(2_000L to "ignored fallback"),
             wordLines = listOf(
-                wordLine(2_000L, 2_400L, "lead"),
+                LyricParser.WordLine(
+                    2_000L,
+                    2_400L,
+                    listOf(
+                        LyricParser.Word(2_000L, 2_200L, "lead "),
+                        LyricParser.Word(2_200L, 2_400L, "vocal"),
+                    ),
+                ),
                 wordLine(2_050L, 2_450L, "harmony", isBackground = true),
                 wordLine(5_000L, 5_400L, "chorus"),
             ),
@@ -69,7 +76,9 @@ class LandscapeNowPlayingLyricsTest {
         val document = inputs.forMedia("track").document
         assertEquals(2, document.groups.size)
         val group = document.groups.first()
-        assertEquals("lead", group.mainLine.mainText)
+        assertTrue(document.hasWordTiming)
+        assertEquals("lead vocal", group.mainLine.mainText)
+        assertEquals(listOf(2_000L, 2_200L), group.mainLine.words.map { it.startTimeMs })
         assertEquals("harmony", assertNotNull(group.backgroundLine).mainText)
         assertEquals("translation", group.mainLine.translatedText)
         assertEquals("romanization", group.mainLine.romanText)
@@ -80,21 +89,6 @@ class LandscapeNowPlayingLyricsTest {
 
         val hidden = inputs.copy(showTranslated = false, showRoman = false).forMedia("track").document
         assertTrue(!hidden.hasTranslatedLyrics && !hidden.hasRomanLyrics)
-    }
-
-    @Test
-    fun neighboursAreSoftDuringFollowAndAllRowsAreClearWhenReading() {
-        fun emphasis(distance: Int, reading: Boolean = false, reducedMotion: Boolean = false) =
-            landscapeLyricEmphasis(distance, reading, reducedMotion)
-
-        assertEquals(LandscapeLyricEmphasis(1f), emphasis(0))
-        for (distance in listOf(-1, 1, 2)) {
-            assertTrue(emphasis(distance).opacity < 1f)
-            assertTrue(emphasis(distance).blurInGaps > 0f)
-            assertEquals(LandscapeLyricEmphasis(1f), emphasis(distance, reading = true))
-            assertEquals(0f, emphasis(distance, reducedMotion = true).blurInGaps)
-        }
-        assertTrue(emphasis(1).opacity > emphasis(2).opacity)
     }
 
     private fun wordLine(start: Long, end: Long, text: String, isBackground: Boolean = false) =

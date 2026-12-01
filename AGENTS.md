@@ -959,11 +959,11 @@ Playback has two stacked full-screen surfaces and one lyric renderer. `MiniNowPl
 Desktop rail's now-playing action, and OS/deep-link now-playing requests open
 `PushedDest.NowPlaying` → `ui/screen/NowPlayingScreen.kt`. Portrait and constrained windows
 keep the expressive artwork, wavy seek track and floating toolbar. Wide landscape uses an
-edge-to-edge artwork palette, a permanent transport deck on the left and synchronized line
-lyrics on the right. The lines share the full-lyric page's media-scoped AMLL document without
-requesting lyrics independently. The lyrics shortcut pushes `PushedDest.FullLyric` →
-`AmllPlayerScreen` → `NativeAmllScreen`, the dedicated word-timed page. Back returns from lyrics
-to Now Playing and from Now Playing to the app. Both are `focusOrPush` destinations that hide
+edge-to-edge artwork palette, a permanent transport deck on the left and the existing AMLL
+viewport on the right. The inline pane and the dedicated lyric page share the renderer and the
+same media-scoped lyric and playback inputs. The inline pane does not request lyrics separately.
+The lyrics shortcut pushes `PushedDest.FullLyric` → `AmllPlayerScreen` → `NativeAmllScreen`.
+Back returns from lyrics to Now Playing and from Now Playing to the app. Both are `focusOrPush` destinations that hide
 the mini player, rise over the tabs and cross-fade between each other (`isPlayerSurface` in
 `App.kt`). The desktop rail is out of view in landscape Now Playing. On Android, the player is
 a separate full-window layer; it projects the fold from the safe insets before the first draw,

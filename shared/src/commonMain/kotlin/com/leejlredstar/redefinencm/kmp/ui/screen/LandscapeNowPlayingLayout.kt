@@ -4,7 +4,6 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.leejlredstar.redefinencm.kmp.ui.component.ExpressiveLayout
 import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackFold
 import com.leejlredstar.redefinencm.kmp.ui.component.isWidePlaybackViewport
@@ -60,10 +59,6 @@ internal fun landscapePlayerPanes(
 
 internal fun landscapeDeckWidth(available: Dp, height: Dp): Dp =
     (height * 0.47f).coerceIn(ExpressiveLayout.MinimumTouchTarget * 5, 500.dp).coerceAtMost(available)
-
-/** Reference scale: about 44sp on a 1024×768 canvas, down to 22sp on short phones. */
-internal fun landscapeLyricFontSize(width: Dp, height: Dp) =
-    minOf(width.value * 0.094f, height.value * 0.057f).coerceIn(22f, 56f).sp
 
 internal fun landscapeCoverSize(width: Int, height: Int, deckHeight: Int, gap: Int): Int =
     minOf(width, height - deckHeight - gap).coerceAtLeast(0)
