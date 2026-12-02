@@ -6,8 +6,8 @@ import kotlinx.coroutines.flow.StateFlow
  * The processor a model actually runs on.
  *
  * There is deliberately no CPU entry. Smart transitions run the beat model only on a neural
- * accelerator, or on the GPU when there is none; a device offering neither gets the analysis
- * that needs no model (energy, key, silence) and a crossfade instead of a beat-matched blend.
+ * accelerator or GPU. When the model cannot run, analysis can still measure energy, key and
+ * clearly accented rhythm from the audio; it never uses a CPU neural delegate.
  */
 enum class InferenceAccelerator(val label: String) {
     NPU("NPU"),

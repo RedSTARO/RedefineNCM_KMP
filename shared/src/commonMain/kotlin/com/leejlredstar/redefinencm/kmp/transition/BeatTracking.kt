@@ -1,5 +1,7 @@
 package com.leejlredstar.redefinencm.kmp.transition
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.math.abs
 
 /** Frame-wise logits for one analysed section, one value per mel frame. */
@@ -28,8 +30,10 @@ suspend fun runBeatModel(model: BeatActivationModel, mel: MelFrames): BeatActiva
     val chunks = beatModelChunks(frames)
     val bins = BeatModelFeatures.MEL_BINS
     val input = FloatArray(BEAT_MODEL_CHUNK_FRAMES * bins)
+    val context = currentCoroutineContext()
     // Reversed, so a chunk that starts earlier overwrites the overlap a later one wrote.
     for (chunk in chunks.asReversed()) {
+        context.ensureActive()
         input.fill(0f)
         val sourceStart = maxOf(chunk.start, 0)
         val sourceEnd = minOf(chunk.start + BEAT_MODEL_CHUNK_FRAMES, frames)
@@ -41,9 +45,7 @@ suspend fun runBeatModel(model: BeatActivationModel, mel: MelFrames): BeatActiva
             endIndex = sourceEnd * bins,
         )
         val output = model.infer(input)
-        require(output.size == BEAT_MODEL_CHUNK_FRAMES * 2) {
-            "Beat model returned ${output.size} values, expected ${BEAT_MODEL_CHUNK_FRAMES * 2}"
-        }
+        validateBeatLogits(output)
         val keepFrom = chunk.start + BEAT_MODEL_BORDER_FRAMES
         val keepUntil = minOf(chunk.start + chunk.length - BEAT_MODEL_BORDER_FRAMES, frames)
         for (piece in maxOf(keepFrom, 0) until keepUntil) {
@@ -53,6 +55,12 @@ suspend fun runBeatModel(model: BeatActivationModel, mel: MelFrames): BeatActiva
         }
     }
     return BeatActivations(beat, downbeat)
+}
+
+internal fun validateBeatLogits(output: FloatArray) {
+    require(output.size == BEAT_MODEL_CHUNK_FRAMES * 2 && output.all { it.isFinite() }) {
+        "Beat model must return ${BEAT_MODEL_CHUNK_FRAMES * 2} finite logits; got ${output.size} values"
+    }
 }
 
 internal data class BeatModelChunk(val start: Int, val length: Int)

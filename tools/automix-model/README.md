@@ -11,7 +11,9 @@ The Android and desktop apps do not ship these files. They download theirs the f
 transitions need the model, from this repository at the commit pinned in
 `shared/src/commonMain/kotlin/com/leejlredstar/redefinencm/kmp/transition/BeatModelDownloads.kt`:
 jsDelivr's CDNs first, then GitHub's raw file host. A download is kept only when its size and
-SHA-256 match the pinned values. To ship a new model, commit it and update that file;
+SHA-256 match the pinned values. When a supported player has no usable model, the shared analyzer
+can still align a clearly accented and stable rhythm measured from the audio. It does not run the
+model on the CPU or make a beat grid from catalog BPM. To ship a new model, commit it and update that file;
 `BeatModelDownloadsTest` fails until the two agree. The web app serves the ONNX file with its own
 pages.
 
@@ -93,6 +95,8 @@ The downbeat F-measure was 0.82 to 1.0.
   desktop mixer. The reference PyTorch tracker, run on the rendered file, found steady beats
   through the blend: a mean interval of 473 ms with a 12 ms spread, against 10 ms from frame
   quantisation alone, and no doubled beats.
+
+For the offline player regression (three-track queue, local downloads, and an independent GPU render), see [Smart transitions: verify what actually played](android-playback-qa.md).
 
 ## Reproducing
 

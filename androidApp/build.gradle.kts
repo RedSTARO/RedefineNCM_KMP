@@ -17,6 +17,8 @@ kotlin {
 }
 dependencies {
     implementation(projects.shared)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.junit)
 
     implementation(libs.androidx.activity.compose)
     implementation(libs.koin.android)
@@ -39,6 +41,7 @@ android {
 
     defaultConfig {
         applicationId = "com.leejlredstar.redefinencm.kmp"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
         versionCode = appVersionCode

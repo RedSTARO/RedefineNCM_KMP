@@ -754,6 +754,19 @@
     <string name="view">View</string>
     <string name="playbackSourcePlaylist">playlist “{playlistName}”</string>
     <string name="playlistCover">Playlist cover</string>
+    <string name="smartPlaylistTitle">Smart mix</string>
+    <string name="smartPlaylistExplain">Arrange the {count} tracks loaded in this playlist. Analyze up to {limit} new tracks, using downloads first or a standard-quality stream otherwise. The source playlist will not change.</string>
+    <string name="smartPlaylistProgress">Checking tracks: {done}/{total}</string>
+    <string name="smartPlaylistPreparing">Checking tempo information and arranging…</string>
+    <string name="smartPlaylistFailed">Could not prepare the preview. Playback and the source playlist were not changed.</string>
+    <string name="smartPlaylistStart">Analyze tracks</string>
+    <string name="smartPlaylistPlay">Enable smart transitions and play</string>
+    <string name="smartPlaylistMatches">Audio-confirmed beat matches: {before} → {after}, out of {total} adjacent pairs</string>
+    <string name="smartPlaylistMeasured">Tracks analyzed from audio: {count}</string>
+    <string name="smartPlaylistEstimated">Another {count} pairs are estimated from catalog BPM only. A beat match is not guaranteed.</string>
+    <string name="smartPlaylistPreserved">No better order was found. The original order was kept.</string>
+    <string name="smartPlaylistPlayNote">Playing replaces the queue, turns off shuffle, and enables Smart transitions in Settings. You can turn them off any time. Actual playback depends on the source and player.</string>
+    <string name="smartPlaylistTrack">{index}. {title}</string>
     <plural name="playlistSongCount" by="count">
         <one>{count} song</one>
         <other>{count} songs</other>
@@ -849,21 +862,33 @@
     <string name="transitionCrossfadeMenu">Crossfade (fixed length)</string>
     <string name="transitionSmartMenu">Smart transition (joins songs on the beat)</string>
     <string name="transitionUnsupported">This platform's player doesn't support song transitions yet</string>
-    <string name="transitionCrossfadeNote">The next song fades in as the previous one fades out</string>
-    <string name="transitionSmartFixedTempoNote">Analyzes both songs' loudness, beat and key, and joins them at a bar line. This platform doesn't change playback speed, so the beats aren't aligned</string>
-    <string name="transitionSmartNote">Analyzes both songs' loudness, beat and key, and joins them at a bar line. When their tempos are close, the previous song's speed is adjusted slightly so the beats line up</string>
+    <string name="transitionWaitingForNext">Waiting for another song in the queue</string>
+    <string name="transitionPlanUnknownDuration">No transition planned yet: the current song's length is unknown</string>
+    <string name="transitionPlanShortTrack">No mix planned: one of these songs is too short</string>
+    <string name="transitionPlanContinuousAlbum">No mix planned: these album tracks run straight into each other</string>
+    <string name="transitionPlanCrossfade">Crossfade planned for these songs</string>
+    <string name="transitionPlanAnalyzing">Analyzing these songs. A crossfade is planned for now</string>
+    <string name="transitionPlanNoSource">Crossfade planned: no audio source was available for analysis</string>
+    <string name="transitionPlanIncomplete">Crossfade planned: beat analysis could not finish</string>
+    <string name="transitionPlanFixedTempo">Crossfade planned: this player can't adjust the tempo</string>
+    <string name="transitionPlanUnsuitableBeats">Analysis complete. Crossfade planned because these beats can't be matched reliably</string>
+    <string name="transitionPlanLocalRhythm">Steady downbeats detected in the audio; a beat-matched transition is planned using local rhythm detection</string>
+    <string name="transitionPlanBeatMatched">Analysis complete. A beat-matched transition is planned for these songs</string>
+    <string name="transitionLastOverlap">Last playback overlap this session: {kind}</string>
+    <string name="transitionOverlapNone">None yet</string>
+    <string name="transitionOverlapBeatMatched">Beat-matched</string>
     <string name="transitionLength">Transition length</string>
     <plural name="secondsValue" by="seconds">
         <one>{seconds} second</one>
         <other>{seconds} seconds</other>
     </plural>
-    <string name="beatAnalysis">Beat analysis</string>
+    <string name="beatAnalysis">Beat model</string>
     <string name="beatModelNotLoaded">Not loaded yet</string>
     <string name="beatModelNotLoadedNote">Loads with the first smart transition, or check now</string>
     <string name="beatModelLoading">Loading the beat model…</string>
-    <string name="beatModelReadyNote">The beat model runs only on the NPU or GPU and leaves the CPU free</string>
+    <string name="beatModelReadyNote">The beat model is ready to analyze songs</string>
     <string name="beatModelUnavailable">Unavailable</string>
-    <string name="beatModelUnavailableNote">{reason}. Transitions still follow loudness but don't align the beats</string>
+    <string name="beatModelUnavailableNote">{reason}. Audio with a clear pulse and downbeats can still be beat-matched; otherwise a loudness-based crossfade is used</string>
     <string name="beatAnalysisSourceNote">Analysis reads a separate standard-quality copy of each song; downloaded songs are read from their local files</string>
     <string name="beatModelDownloading">Downloading the beat model {percent}%</string>
     <string name="beatModelDownloadNote">The beat model, about 9 MB, is downloaded from jsDelivr or GitHub the first time it's needed and kept on this device once its checksum matches</string>

@@ -53,6 +53,8 @@ import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestorer
 import com.leejlredstar.redefinencm.kmp.transition.AnalysisLocalAudio
 import com.leejlredstar.redefinencm.kmp.transition.BeatModelLoader
 import com.leejlredstar.redefinencm.kmp.transition.ProviderAnalysisUrlResolver
+import com.leejlredstar.redefinencm.kmp.data.NeteasePlaylistHints
+import com.leejlredstar.redefinencm.kmp.transition.SmartPlaylistService
 import com.leejlredstar.redefinencm.kmp.transition.SongTransitionCoordinator
 import com.leejlredstar.redefinencm.kmp.transition.TrackAnalyzer
 import com.leejlredstar.redefinencm.kmp.transition.TrackEndsDecoder
@@ -298,8 +300,8 @@ val sharedModule = module {
     // Started by the process-wide restorer after settings load, without waiting for a screen.
     single { PlaybackReportingCoordinator(get(), get(), get()) }
 
-    // Smart song transitions. A platform without an accelerated beat model or an analysis decoder
-    // binds neither, and gets crossfades placed without beat grids.
+    // Smart song transitions. A clear local four-beat rhythm can be matched without a model;
+    // platforms without an analysis decoder fall back to an ordinary crossfade.
     single {
         val local = getOrNull<AnalysisLocalAudio>()
         TrackAnalyzer(
@@ -311,6 +313,7 @@ val sharedModule = module {
     }
     // The restorer starts this alongside the reporter before publishing the restored queue.
     single { SongTransitionCoordinator(get(), get(), get()) }
+    single { SmartPlaylistService(get(), NeteasePlaylistHints(get<Repository>()::getSongWikiSummary)) }
 
     // ViewModels
     // One login page per provider; the provider is the injection parameter.

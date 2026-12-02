@@ -1,5 +1,6 @@
 package com.leejlredstar.redefinencm.kmp.transition
 
+import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.player.MediaInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -50,13 +51,16 @@ fun interface AnalysisUrlResolver {
     suspend fun resolve(media: MediaInfo): String?
 }
 
+/** Only a failed URL lookup is [noSource]; a decoder failure is not a playback-source diagnosis. */
+internal data class AnalysisOutcome(val analysis: TrackAnalysis?, val noSource: Boolean = false)
+
 /**
  * Analyses the two ends of a track once and remembers the answer.
  *
  * Results are cached in memory by media id, never by URL, because stream URLs expire and are
  * never stored. Concurrent requests for the same track share one decode. The beat model is
- * loaded on first use and kept; when it cannot be loaded on an NPU or GPU, analysis still runs
- * and simply carries no beat grids.
+ * loaded on first use and kept. Without it, a steady, accented rhythm can still yield a grid
+ * from the spectrum; neither flat audio nor tempo metadata alone can establish a downbeat.
  */
 class TrackAnalyzer(
     private val decoder: TrackEndsDecoder,
@@ -66,7 +70,8 @@ class TrackAnalyzer(
     private val cacheSize: Int = 48,
 ) {
     init { require(cacheSize > 0) }
-    private data class Pending(val job: Deferred<TrackAnalysis?>, var waiters: Int = 0)
+    private data class Pending(val job: Deferred<AnalysisOutcome>, var waiters: Int = 0)
+    private data class Failure(val noSource: Boolean, val at: TimeSource.Monotonic.ValueTimeMark)
     private val scope = CoroutineScope(SupervisorJob() + computeDispatcher)
     // Current and next track can be decoded together, without a skip burst opening more decoders.
     private val analysisSlots = Semaphore(2)
@@ -75,7 +80,7 @@ class TrackAnalyzer(
     private val inFlight = HashMap<String, Pending>()
     // A track that could not be fetched or decoded is not retried on every re-plan: each retry
     // would download it again. It is tried again after RETRY_AFTER.
-    private val failures = LinkedHashMap<String, TimeSource.Monotonic.ValueTimeMark>()
+    private val failures = LinkedHashMap<String, Failure>()
     private val modelLock = Mutex()
     private var model: BeatActivationModel? = null
     private var unavailableSince: TimeSource.Monotonic.ValueTimeMark? = null
@@ -90,21 +95,33 @@ class TrackAnalyzer(
      * The analysis of [media], decoding it if needed. Null when the track cannot be fetched or
      * decoded; cancellation only stops a shared decode after its last waiter leaves.
      */
-    suspend fun analyze(media: MediaInfo): TrackAnalysis? {
+    suspend fun analyze(media: MediaInfo): TrackAnalysis? = analyzeOutcome(media).analysis
+
+    /** Bulk preview reuses a ready model, but does not wait for a model download or start one. */
+    internal suspend fun analyzeForPlaylist(media: MediaInfo): TrackAnalysis? =
+        analyzeOutcome(media, waitForModel = false).analysis
+
+    internal suspend fun analyzeOutcome(media: MediaInfo, waitForModel: Boolean = true): AnalysisOutcome {
+        val cached = cached(media.id)
+        if (waitForModel && cached != null && cached.beatAccelerator == null) {
+            // A local grid can arm a plan immediately. Retry the model on this analysis path
+            // without withholding that already cached plan from the player.
+            loadedModel()
+        }
         val pending = cacheLock.withLock {
-            cache[media.id]?.let { hit ->
-                // Refresh its place in the LRU order.
-                cache.remove(media.id)
-                cache[media.id] = hit
-                return hit
+            cache.remove(media.id)?.let { hit ->
+                cache[media.id] = hit // refresh its place in the LRU order
+                if (!waitForModel || hit.beatAccelerator != null || _accelerator.value !is BeatAcceleratorState.Ready) {
+                    return AnalysisOutcome(hit)
+                }
             }
-            failures[media.id]?.let { failedAt ->
-                if (failedAt.elapsedNow() < RETRY_AFTER) return null
+            failures[media.id]?.let { failure ->
+                if (failure.at.elapsedNow() < RETRY_AFTER) return AnalysisOutcome(cache[media.id], failure.noSource)
                 failures.remove(media.id)
             }
             inFlight.getOrPut(media.id) {
                 Pending(scope.async(start = CoroutineStart.LAZY) {
-                    analysisSlots.withPermit { runAnalysis(media) }
+                    analysisSlots.withPermit { runAnalysis(media, waitForModel) }
                 })
             }.also { it.waiters++ }
         }
@@ -114,18 +131,20 @@ class TrackAnalyzer(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
-                null
+                AnalysisOutcome(null)
             }
-            cacheLock.withLock {
-                if (result != null) {
-                    cache[media.id] = result
+            return cacheLock.withLock {
+                if (result.analysis != null) {
+                    cache[media.id] = result.analysis
                     while (cache.size > cacheSize) cache.remove(cache.keys.first())
+                    result
                 } else {
-                    failures[media.id] = TimeSource.Monotonic.markNow()
+                    failures[media.id] = Failure(result.noSource, TimeSource.Monotonic.markNow())
                     while (failures.size > cacheSize) failures.remove(failures.keys.first())
+                    // Keep the usable energy profile if re-fetching for an upgrade failed.
+                    AnalysisOutcome(cache[media.id], result.noSource)
                 }
             }
-            return result
         } finally {
             // A cancelled await must still release its reference and remove the deferred.
             withContext(NonCancellable) {
@@ -152,20 +171,20 @@ class TrackAnalyzer(
         return _accelerator.value
     }
 
-    private suspend fun runAnalysis(media: MediaInfo): TrackAnalysis? {
-        val url = urls.resolve(media) ?: return null
-        val decoded = decoder.decode(url, TrackAnalysis.SECTION_MS, media.duration) ?: return null
-        val duration = decoded.durationMs.takeIf { it > 0L } ?: media.duration.takeIf { it > 0L } ?: return null
-        val beatModel = loadedModel()
-        return withContext(computeDispatcher) {
-            TrackAnalysis(
-                mediaId = media.id,
-                durationMs = duration,
-                head = decoded.head?.let { analyzeSection(it, GridEdge.START, beatModel) },
-                tail = decoded.tail?.let { analyzeSection(it, GridEdge.END, beatModel) },
-                beatAccelerator = beatModel?.accelerator,
-            )
-        }
+    private suspend fun runAnalysis(media: MediaInfo, waitForModel: Boolean): AnalysisOutcome {
+        val url = urls.resolve(media) ?: return AnalysisOutcome(null, noSource = true)
+        val decoded = decoder.decode(url, TrackAnalysis.SECTION_MS, media.duration) ?: return AnalysisOutcome(null)
+        val duration = decoded.durationMs.takeIf { it > 0L } ?: media.duration.takeIf { it > 0L }
+            ?: return AnalysisOutcome(null)
+        val beatModel = if (waitForModel) loadedModel() else if (accelerator.value is BeatAcceleratorState.Ready) {
+            modelLock.withLock { model }
+        } else null
+        val head = decoded.head?.let { analyzeSection(it, GridEdge.START, beatModel) }
+        val tail = decoded.tail?.let { analyzeSection(it, GridEdge.END, beatModel) }
+        // A model may have compiled but failed on an actual section. Don't label that analysis
+        // complete: it can be upgraded with a recovered model, unlike an actual gridless song.
+        val ranOn = beatModel?.let { used -> modelLock.withLock { used.takeIf { it === model }?.accelerator } }
+        return AnalysisOutcome(TrackAnalysis(media.id, duration, head, tail, ranOn))
     }
 
     private suspend fun analyzeSection(
@@ -188,17 +207,46 @@ class TrackAnalyzer(
                 maxOf(until - GRID_FOCUS_MS, window.startMs) to until
             }
         }
-        val grid = beatModel?.let { model ->
-            val activations = modelLock.withLock { runBeatModel(model, features.mel) }
-            fitBeatGrid(pickBeatEvents(activations), window.startMs, focusFrom, focusUntil, edge)
+        val activations = beatModel?.let { infer(it, features.mel) }
+        val modelGrid = activations?.let {
+            fitBeatGrid(pickBeatEvents(it), window.startMs, focusFrom, focusUntil, edge)
         }
+        // This uses the spectrum already computed for key, not a CPU neural delegate.
+        // Keep an existing model grid (including a non-four-beat meter); use local rhythm when
+        // inference failed or could not supply a grid at all.
+        val localGrid = if (modelGrid == null && energy.firstAudibleMs() != null) {
+            estimateOnsetBeatGrid(features.mel, window.startMs, focusFrom, focusUntil, edge)
+        } else null
         return SectionAnalysis(
             startMs = window.startMs,
             endMs = sectionEnd,
             energy = energy,
-            grid = grid,
+            grid = modelGrid ?: localGrid,
             key = estimateKey(features.chroma),
+            gridSource = when {
+                modelGrid != null -> BeatGridSource.MODEL
+                localGrid != null -> BeatGridSource.LOCAL_RHYTHM
+                else -> null
+            },
         )
+    }
+
+    private suspend fun infer(expected: BeatActivationModel, mel: MelFrames): BeatActivations? = modelLock.withLock {
+        // Another analysis may have retired this model while this section computed its spectrum.
+        if (model !== expected) return@withLock null
+        try {
+            runBeatModel(expected, mel)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            model = null
+            unavailableSince = TimeSource.Monotonic.markNow()
+            _accelerator.value = BeatAcceleratorState.Unavailable(
+                strings.beatModelDevicesFailed(failure.message ?: expected.deviceLabel), retryable = true,
+            )
+            runCatching { expected.close() }
+            null // Keep energy and key; a driver failure is not an audio-decode failure.
+        }
     }
 
     private suspend fun loadedModel(retryNow: Boolean = false): BeatActivationModel? = modelLock.withLock {

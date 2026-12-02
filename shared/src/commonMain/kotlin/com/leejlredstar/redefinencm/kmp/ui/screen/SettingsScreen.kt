@@ -93,6 +93,8 @@ import com.leejlredstar.redefinencm.kmp.transition.SongTransitionCoordinator
 import com.leejlredstar.redefinencm.kmp.transition.SongTransitionMode
 import com.leejlredstar.redefinencm.kmp.transition.SongTransitionPreferences
 import com.leejlredstar.redefinencm.kmp.transition.TransitionCapability
+import com.leejlredstar.redefinencm.kmp.transition.TransitionKind
+import com.leejlredstar.redefinencm.kmp.transition.TransitionPlanReason
 import com.leejlredstar.redefinencm.kmp.ui.component.ExpressiveFeatureIcon
 import com.leejlredstar.redefinencm.kmp.ui.component.ExpressiveLayout
 import com.leejlredstar.redefinencm.kmp.ui.component.ExpressiveLoadingState
@@ -420,6 +422,8 @@ fun SettingsScreen(
     // Keep observers and the permission launcher under the screen, independent of which
     // category's items happen to be on screen when they complete.
     val transitionPreferences by songTransitions.preferences.collectAsState()
+    val transitionPlan by songTransitions.lastPlan.collectAsState()
+    val lastObservedOverlap by songTransitions.lastObservedOverlap.collectAsState()
     val transitionAccelerator by songTransitions.accelerator.collectAsState()
     val transitionModelDownload = songTransitions.modelDownload
     val transitionDownloadProgress = transitionModelDownload?.collectAsState()?.value
@@ -525,6 +529,8 @@ fun SettingsScreen(
             SettingsCategory.Transition -> {
                 SongTransitionSettings(
                     current = transitionPreferences ?: SongTransitionPreferences(),
+                    planReason = transitionPlan?.reason,
+                    lastObservedOverlap = lastObservedOverlap,
                     accelerator = transitionAccelerator,
                     downloadProgress = transitionDownloadProgress,
                     downloadsModel = transitionModelDownload != null,
@@ -1380,6 +1386,8 @@ private val SongTransitionMode.menuLabel: String
 @Composable
 private fun SongTransitionSettings(
     current: SongTransitionPreferences,
+    planReason: TransitionPlanReason?,
+    lastObservedOverlap: TransitionKind?,
     accelerator: BeatAcceleratorState,
     downloadProgress: Float?,
     downloadsModel: Boolean,
@@ -1398,7 +1406,16 @@ private fun SongTransitionSettings(
         menuLabel = { it.menuLabel },
         index = 0,
         count = rows,
-        supportingText = listOfNotNull(songTransitionNote(current.mode, capability)),
+        supportingText = listOfNotNull(
+            songTransitionNote(current.mode, capability, planReason),
+            strings.transitionLastOverlap(
+                when (lastObservedOverlap) {
+                    null -> strings.transitionOverlapNone
+                    TransitionKind.CROSSFADE -> strings.transitionCrossfade
+                    TransitionKind.BEAT_MATCHED -> strings.transitionOverlapBeatMatched
+                },
+            ),
+        ),
         onUpdate = onModeChange,
     )
     when (current.mode) {
@@ -1420,13 +1437,29 @@ private fun SongTransitionSettings(
     }
 }
 
-private fun songTransitionNote(mode: SongTransitionMode, capability: TransitionCapability): String? = when {
-    mode == SongTransitionMode.OFF -> null
-    capability == TransitionCapability.NONE -> strings.transitionUnsupported
-    mode == SongTransitionMode.CROSSFADE -> strings.transitionCrossfadeNote
-    capability == TransitionCapability.CROSSFADE ->
-        strings.transitionSmartFixedTempoNote
-    else -> strings.transitionSmartNote
+private fun songTransitionNote(
+    mode: SongTransitionMode,
+    capability: TransitionCapability,
+    reason: TransitionPlanReason?,
+): String? {
+    if (mode == SongTransitionMode.OFF) return null
+    if (capability == TransitionCapability.NONE) return strings.transitionUnsupported
+    return when (reason) {
+        null -> strings.transitionWaitingForNext
+        TransitionPlanReason.OFF -> null
+        TransitionPlanReason.UNSUPPORTED -> strings.transitionUnsupported
+        TransitionPlanReason.DURATION_UNKNOWN -> strings.transitionPlanUnknownDuration
+        TransitionPlanReason.TRACK_TOO_SHORT -> strings.transitionPlanShortTrack
+        TransitionPlanReason.CONTINUOUS_ALBUM -> strings.transitionPlanContinuousAlbum
+        TransitionPlanReason.FIXED_CROSSFADE -> strings.transitionPlanCrossfade
+        TransitionPlanReason.ANALYSIS_PENDING -> strings.transitionPlanAnalyzing
+        TransitionPlanReason.NO_ANALYSIS_SOURCE -> strings.transitionPlanNoSource
+        TransitionPlanReason.ANALYSIS_INCOMPLETE -> strings.transitionPlanIncomplete
+        TransitionPlanReason.FIXED_TEMPO -> strings.transitionPlanFixedTempo
+        TransitionPlanReason.BEATS_UNSUITABLE -> strings.transitionPlanUnsuitableBeats
+        TransitionPlanReason.BEAT_MATCHED -> strings.transitionPlanBeatMatched
+        TransitionPlanReason.LOCAL_RHYTHM_MATCHED -> strings.transitionPlanLocalRhythm
+    }
 }
 
 @Composable

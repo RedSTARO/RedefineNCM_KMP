@@ -2,10 +2,11 @@ package com.leejlredstar.redefinencm.kmp.transition
 
 import kotlinx.serialization.Serializable
 
-/**
- * What the planner knows about one stretch of a track: its loudness everywhere, its beat grid
- * when the model ran and found a steady tempo, and its key.
- */
+/** How a measured section got its beat and downbeat timestamps; metadata is never a source. */
+@Serializable
+enum class BeatGridSource { MODEL, LOCAL_RHYTHM }
+
+/** A section's measured loudness, optional beat grid and key. */
 @Serializable
 data class SectionAnalysis(
     val startMs: Long,
@@ -13,6 +14,7 @@ data class SectionAnalysis(
     val energy: EnergyProfile,
     val grid: BeatGrid?,
     val key: MusicalKey?,
+    val gridSource: BeatGridSource? = if (grid != null) BeatGridSource.MODEL else null,
 )
 
 /**
@@ -20,7 +22,8 @@ data class SectionAnalysis(
  *
  * Only the two ends are decoded: the planner never places a transition in the middle of a
  * song, and the ends are all a transition touches. [beatAccelerator] records which processor
- * produced the grids, or null when the model did not run and the grids are absent.
+ * ran the neural model, or null when it did not run. A section may still have a reliable grid
+ * from its locally measured rhythm; [SectionAnalysis.gridSource] identifies the actual method.
  */
 @Serializable
 data class TrackAnalysis(
@@ -33,7 +36,7 @@ data class TrackAnalysis(
 ) {
     companion object {
         /** Bumped whenever a change here would make a cached analysis mean something else. */
-        const val VERSION: Int = 1
+        const val VERSION: Int = 2
 
         /** How much of each end is decoded. Long enough for an eight-bar blend at 60 BPM. */
         const val SECTION_MS: Long = 45_000L

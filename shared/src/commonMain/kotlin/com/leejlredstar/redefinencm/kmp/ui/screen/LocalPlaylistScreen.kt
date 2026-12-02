@@ -49,6 +49,7 @@ fun LocalPlaylistScreen(
     viewModel: LocalLibraryViewModel = koinInject(),
     player: PlatformPlayer = koinInject(),
     settings: PlatformSettings = koinInject(),
+    isActive: Boolean = true,
 ) {
     val library by viewModel.library.collectAsState()
     val readFailed by viewModel.readFailed.collectAsState()
@@ -59,6 +60,19 @@ fun LocalPlaylistScreen(
         settings.getBoolean(SettingKeys.REPLACE_PLAYLIST, SettingKeys.REPLACE_PLAYLIST_DEFAULT)
     }
     val source = UiText { it.playbackSourceLocalPlaylist(playlist?.displayName.orEmpty()) }
+    val smartMix = rememberSmartPlaylistAction(
+        tracks = queue,
+        player = player,
+        active = isActive && !readFailed && queue.size == tracks.size,
+        sourceStillCurrent = {
+            viewModel.enabled.value && !viewModel.readFailed.value &&
+                viewModel.library.value?.playlist(playlistId) == playlist
+        },
+        onPlay = { arranged ->
+            PlaybackSource.set(source)
+            player.setQueue(arranged, 0)
+        },
+    )
 
     var renaming by rememberSaveable { mutableStateOf(false) }
     var confirmingDelete by remember { mutableStateOf(false) }
@@ -98,6 +112,11 @@ fun LocalPlaylistScreen(
                         }
                     } else null,
                 )
+            }
+        }
+        if (smartMix != null) {
+            item(key = "local-playlist-smart-mix") {
+                SmartPlaylistButton(smartMix, Modifier.padding(horizontal = LocalExpressivePageGutter.current))
             }
         }
         when {

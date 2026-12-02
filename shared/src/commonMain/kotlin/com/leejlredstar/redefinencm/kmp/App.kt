@@ -1130,6 +1130,7 @@ private fun AppContent(
                                                 playlistId = dest.id,
                                                 onBack = ::back,
                                                 scaffoldPadding = screenPadding,
+                                                isActive = target == activeDestination,
                                             )
                                             is PushedDest.Artist -> ArtistScreen(
                                                 artistId = dest.id,
@@ -1145,6 +1146,7 @@ private fun AppContent(
                                             )
                                             is PushedDest.Playlist -> PlaylistDetailScreen(
                                                 playlistId = dest.id,
+                                                isActive = target == activeDestination,
                                                 scaffoldPadding = screenPadding,
                                                 onBack = ::back,
                                                 onOpenDownloads = ::openDownloads,

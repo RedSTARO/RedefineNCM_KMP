@@ -187,13 +187,18 @@ private class LiteRtBeatActivationModel(
     companion object {
         fun runOnce(model: CompiledModel, spectrogram: FloatArray): FloatArray {
             val inputs = model.createInputBuffers()
-            val outputs = model.createOutputBuffers()
             try {
-                inputs[0].writeFloat(spectrogram)
-                model.run(inputs, outputs)
-                return outputs[0].readFloat()
+                val outputs = model.createOutputBuffers()
+                try {
+                    require(inputs.size == 1 && outputs.size == 1) { "Unexpected LiteRT beat model signature" }
+                    inputs[0].writeFloat(spectrogram)
+                    model.run(inputs, outputs)
+                    return outputs[0].readFloat().also(::validateBeatLogits)
+                } finally {
+                    outputs.forEach(TensorBuffer::close)
+                }
             } finally {
-                (inputs + outputs).forEach(TensorBuffer::close)
+                inputs.forEach(TensorBuffer::close)
             }
         }
     }

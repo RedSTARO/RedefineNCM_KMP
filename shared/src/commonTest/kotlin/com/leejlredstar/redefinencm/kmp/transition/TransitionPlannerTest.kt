@@ -62,6 +62,7 @@ class TransitionPlannerTest {
         inDuration: Long = 180_000L,
         outAlbum: String = "A",
         inAlbum: String = "B",
+        analysisStatus: TransitionAnalysisStatus = TransitionAnalysisStatus.FINISHED,
     ) = TransitionPlanner.plan(
         outgoingMediaId = "out",
         outgoingAlbum = outAlbum,
@@ -74,18 +75,40 @@ class TransitionPlannerTest {
         mode = mode,
         crossfadeSeconds = 6,
         capability = capability,
+        analysisStatus = analysisStatus,
     )
 
     @Test
-    fun offOrIncapablePlansNothing() {
-        assertNull(plan(null, null, mode = SongTransitionMode.OFF).plan)
-        assertNull(plan(null, null, capability = TransitionCapability.NONE).plan)
-        assertNull(plan(null, null, outDuration = 20_000L).plan)
+    fun explainsWhenNothingIsPlanned() {
+        assertEquals(PlannedTransition(null, TransitionPlanReason.OFF), plan(null, null, mode = SongTransitionMode.OFF))
+        assertEquals(
+            PlannedTransition(null, TransitionPlanReason.UNSUPPORTED),
+            plan(null, null, capability = TransitionCapability.NONE),
+        )
+        val short = PlannedTransition(null, TransitionPlanReason.TRACK_TOO_SHORT)
+        assertEquals(short, plan(null, null, outDuration = 20_000L))
+        assertEquals(short, plan(null, null, inDuration = 20_000L))
+        assertEquals(PlannedTransition(null, TransitionPlanReason.DURATION_UNKNOWN), plan(null, null, outDuration = 0L))
+    }
+
+    @Test
+    fun sameFallbackPlanDistinguishesPendingMissingSourceAndFailedAnalysis() {
+        val pending = plan(null, null, analysisStatus = TransitionAnalysisStatus.PENDING)
+        val noSource = plan(null, null, analysisStatus = TransitionAnalysisStatus.NO_SOURCE)
+        val failed = plan(null, null)
+        assertEquals(TransitionKind.CROSSFADE, assertNotNull(pending.plan).kind)
+        assertEquals(pending.plan, noSource.plan)
+        assertEquals(pending.plan, failed.plan)
+        assertEquals(TransitionPlanReason.ANALYSIS_PENDING, pending.reason)
+        assertEquals(TransitionPlanReason.NO_ANALYSIS_SOURCE, noSource.reason)
+        assertEquals(TransitionPlanReason.ANALYSIS_INCOMPLETE, failed.reason)
     }
 
     @Test
     fun crossfadeEndsAtTheTrackEnd() {
-        val p = assertNotNull(plan(null, null, mode = SongTransitionMode.CROSSFADE).plan)
+        val result = plan(null, null, mode = SongTransitionMode.CROSSFADE)
+        assertEquals(TransitionPlanReason.FIXED_CROSSFADE, result.reason)
+        val p = assertNotNull(result.plan)
         assertEquals(TransitionKind.CROSSFADE, p.kind)
         assertEquals(6_000L, p.overlapMs)
         assertEquals(194_000L, p.startMs)
@@ -97,7 +120,9 @@ class TransitionPlannerTest {
     fun matchingTempiBlendOnTheBeat() {
         val out = analysis("out", 200_000L, tailGrid = grid(124.0, anchorMs = 155_000.0))
         val inc = analysis("in", 180_000L, headGrid = grid(120.0, anchorMs = 400.0), headAudibleFrom = 400L)
-        val p = assertNotNull(plan(out, inc).plan)
+        val result = plan(out, inc)
+        assertEquals(TransitionPlanReason.BEAT_MATCHED, result.reason)
+        val p = assertNotNull(result.plan)
         assertEquals(TransitionKind.BEAT_MATCHED, p.kind)
         // The outgoing track is slowed to the incoming tempo.
         assertTrue(abs(p.outgoingRate - 120.0 / 124.0) < 1e-9)
@@ -135,7 +160,9 @@ class TransitionPlannerTest {
     fun distantTempiFallBackToACrossfadeTrimmedToTheMusic() {
         val out = analysis("out", 200_000L, tailGrid = grid(140.0, anchorMs = 155_000.0), tailAudibleUntil = 195_000L)
         val inc = analysis("in", 180_000L, headGrid = grid(100.0), headAudibleFrom = 2_000L)
-        val p = assertNotNull(plan(out, inc).plan)
+        val result = plan(out, inc)
+        assertEquals(TransitionPlanReason.BEATS_UNSUITABLE, result.reason)
+        val p = assertNotNull(result.plan)
         assertEquals(TransitionKind.CROSSFADE, p.kind)
         // Two tempi that are not matched share no beat to move on.
         assertNull(p.incomingBeat)
@@ -148,7 +175,9 @@ class TransitionPlannerTest {
     fun withoutTempoControlBeatsAreNotMatched() {
         val out = analysis("out", 200_000L, tailGrid = grid(124.0, anchorMs = 155_000.0))
         val inc = analysis("in", 180_000L, headGrid = grid(120.0))
-        val p = assertNotNull(plan(out, inc, capability = TransitionCapability.CROSSFADE).plan)
+        val result = plan(out, inc, capability = TransitionCapability.CROSSFADE)
+        assertEquals(TransitionPlanReason.FIXED_TEMPO, result.reason)
+        val p = assertNotNull(result.plan)
         assertEquals(TransitionKind.CROSSFADE, p.kind)
         assertEquals(1.0, p.outgoingRate)
     }
@@ -157,9 +186,73 @@ class TransitionPlannerTest {
     fun aContinuousAlbumIsLeftGapless() {
         val out = analysis("out", 200_000L)
         val inc = analysis("in", 180_000L)
-        assertNull(plan(out, inc, outAlbum = "Live", inAlbum = "Live").plan)
+        assertEquals(
+            PlannedTransition(null, TransitionPlanReason.CONTINUOUS_ALBUM),
+            plan(out, inc, outAlbum = "Live", inAlbum = "Live"),
+        )
         // The same pair from different albums still blends.
         assertNotNull(plan(out, inc, outAlbum = "Live", inAlbum = "Studio").plan)
+    }
+
+    @Test
+    fun silentOrEmptyEdgesDoNotProveAlbumContinuity() {
+        val out = analysis("out", 200_000L)
+        val inc = analysis("in", 180_000L)
+        val silentOut = analysis("out", 200_000L, tailAudibleUntil = 0L)
+        val silentIn = analysis("in", 180_000L, headAudibleFrom = 180_000L)
+        val emptyIn = inc.copy(head = assertNotNull(inc.head).copy(energy = EnergyProfile(0, emptyList())))
+        for ((a, b) in listOf(silentOut to inc, out to silentIn, out to emptyIn)) {
+            val result = plan(a, b, outAlbum = "Live", inAlbum = "Live")
+            assertEquals(TransitionKind.CROSSFADE, assertNotNull(result.plan).kind)
+        }
+    }
+
+    @Test
+    fun analysisOfAPreviewOrFailedTailSeekCannotCutTheSongShort() {
+        val out = analysis("out", 200_000L, headGrid = grid(120.0))
+        val inc = analysis("in", 180_000L, headGrid = grid(120.0))
+        // The decoder returned [0, 45s] again as the tail of the 200s playback copy.
+        val result = plan(out.copy(tail = out.head), inc, outAlbum = "Live", inAlbum = "Live")
+        assertEquals(TransitionPlanReason.ANALYSIS_INCOMPLETE, result.reason)
+        val fallback = assertNotNull(result.plan)
+        assertEquals(TransitionKind.CROSSFADE, fallback.kind)
+        assertEquals(200_000L, fallback.outgoingEndMs)
+
+        // A different-length incoming copy cannot supply the entry beat or album boundary either.
+        val preview = analysis("in", 45_000L, headGrid = grid(120.0), headAudibleFrom = 5_000L)
+        val other = plan(out, preview, inDuration = 180_000L)
+        assertEquals(TransitionPlanReason.ANALYSIS_INCOMPLETE, other.reason)
+        assertEquals(0L, assertNotNull(other.plan).incomingEntryMs)
+    }
+
+    @Test
+    fun smallDurationDifferencesStillAllowBeatMatching() {
+        val out = analysis("out", 200_000L, tailGrid = grid(120.0))
+        val inc = analysis("in", 180_000L, headGrid = grid(120.0))
+        val result = plan(out, inc, outDuration = 200_250L, inDuration = 179_750L)
+        assertEquals(TransitionPlanReason.BEAT_MATCHED, result.reason)
+    }
+
+    @Test
+    fun noBeatModelIsNotReportedAsTwoAnalyzedSongsWithUnsuitableBeats() {
+        val out = analysis("out", 200_000L)
+        val inc = analysis("in", 180_000L)
+        assertEquals(TransitionPlanReason.BEATS_UNSUITABLE, plan(out, inc).reason)
+        assertEquals(TransitionPlanReason.ANALYSIS_INCOMPLETE, plan(out.copy(beatAccelerator = null), inc).reason)
+    }
+
+    @Test
+    fun matchedLocalRhythmIsNotReportedAsModelInferenceAndDifferentMetersDoNotMix() {
+        val outgoing = analysis("out", 200_000L, tailGrid = grid(120.0))
+        val local = outgoing.copy(beatAccelerator = null, tail = outgoing.tail!!.copy(gridSource = BeatGridSource.LOCAL_RHYTHM))
+        val incoming = analysis("in", 180_000L, headGrid = grid(122.0))
+        val matched = plan(local, incoming)
+        assertEquals(TransitionKind.BEAT_MATCHED, assertNotNull(matched.plan).kind)
+        assertEquals(TransitionPlanReason.LOCAL_RHYTHM_MATCHED, matched.reason)
+        val waltz = incoming.copy(head = incoming.head!!.copy(grid = grid(122.0).copy(beatsPerBar = 3)))
+        val incompatible = plan(local, waltz)
+        assertEquals(TransitionKind.CROSSFADE, assertNotNull(incompatible.plan).kind)
+        assertEquals(TransitionPlanReason.BEATS_UNSUITABLE, incompatible.reason)
     }
 
     @Test

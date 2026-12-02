@@ -15,14 +15,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -55,9 +59,16 @@ class SongTransitionCoordinator(
     val preferences: StateFlow<SongTransitionPreferences?> = _preferences.asStateFlow()
 
     private val _lastPlan = MutableStateFlow<PlannedTransition?>(null)
+    private val modelRecovery = MutableStateFlow(0L)
 
     /** The most recent planning outcome, for the diagnostics line in Settings. */
     val lastPlan: StateFlow<PlannedTransition?> = _lastPlan.asStateFlow()
+
+    /** Last overlap the player reported progressing this session, not a plan or a completed hand-over. */
+    val lastObservedOverlap: StateFlow<TransitionKind?> = player.transitionBlend
+        .mapNotNull { blend -> blend?.takeIf { it.elapsedMs > 0L }?.plan?.kind }
+        .distinctUntilChanged()
+        .stateIn(scope, SharingStarted.Eagerly, null)
 
     val accelerator: StateFlow<BeatAcceleratorState> get() = analyzer.accelerator
 
@@ -70,20 +81,27 @@ class SongTransitionCoordinator(
         scope.launch {
             settings.awaitLoaded()
             reloadPreferences()
-            combine(_preferences.filterNotNull(), player.queueSnapshot, player.duration) { prefs, queue, duration ->
+            combine(
+                _preferences.filterNotNull(), player.queueSnapshot, player.duration, modelRecovery, player.playbackOccurrence,
+            ) { prefs, queue, duration, recovery, occurrence ->
                 val current = queue.currentMedia
                 PlanInputs(
                     preferences = prefs,
                     current = current,
                     next = queue.items.getOrNull(queue.currentIndex + 1),
                     currentIndex = queue.currentIndex,
+                    occurrence = occurrence,
+                    shuffleEnabled = queue.shuffleEnabled,
                     outgoingDurationMs = duration.takeIf { it > 0L } ?: current?.duration ?: 0L,
+                    modelRecovery = if (prefs.mode == SongTransitionMode.SMART) recovery else 0L,
                 )
             }
                 .distinctUntilChanged()
                 .collectLatest(::planAndArm)
         }
     }
+
+    internal fun close() = scope.cancel()
 
     fun setMode(mode: SongTransitionMode) {
         settings.setString(SettingKeys.SONG_TRANSITION_MODE, mode.wireValue)
@@ -108,8 +126,13 @@ class SongTransitionCoordinator(
         )
     }
 
-    /** Loads the beat model now, so Settings can say what smart transitions will run on. */
-    suspend fun probeAccelerator(): BeatAcceleratorState = analyzer.prepareModel()
+    /** A successful retry upgrades the current pair as well as future tracks. */
+    suspend fun probeAccelerator(): BeatAcceleratorState {
+        val wasUnavailable = accelerator.value is BeatAcceleratorState.Unavailable
+        return analyzer.prepareModel().also { state ->
+            if (wasUnavailable && state is BeatAcceleratorState.Ready) modelRecovery.update { it + 1 }
+        }
+    }
 
     private data class PlanInputs(
         val preferences: SongTransitionPreferences,
@@ -117,7 +140,12 @@ class SongTransitionCoordinator(
         val next: MediaInfo?,
         // Equal media IDs can occupy adjacent slots; each slot needs its own hand-over plan.
         val currentIndex: Int,
+        // Backends withdraw the armed plan on an explicit selection or shuffle toggle, even
+        // when the new selection has exactly the same current/next IDs and visible index.
+        val occurrence: Long,
+        val shuffleEnabled: Boolean,
         val outgoingDurationMs: Long,
+        val modelRecovery: Long,
     )
 
     private suspend fun planAndArm(inputs: PlanInputs) {
@@ -135,18 +163,35 @@ class SongTransitionCoordinator(
             arm(plan(inputs, null, null))
             return
         }
+        // Short tracks cannot form an overlap; don't open a decoder or download a model for
+        // them. This also covers the final short slot of a queue made by the playlist arranger.
+        if (inputs.outgoingDurationMs in 1 until TransitionPlanner.MIN_TRACK_MS || next.duration in 1 until TransitionPlanner.MIN_TRACK_MS) {
+            arm(plan(inputs, null, null))
+            return
+        }
         // Smart: arm what is known now, so a blend still happens if analysis is slow or fails,
         // then replace it once both ends are analysed. Replacing is safe until the blend starts.
-        arm(plan(inputs, analyzer.cached(current.id), analyzer.cached(next.id)))
+        val cachedOut = analyzer.cached(current.id)
+        val cachedIn = analyzer.cached(next.id)
+        val initialStatus = if (cachedOut == null || cachedIn == null) TransitionAnalysisStatus.PENDING
+            else TransitionAnalysisStatus.FINISHED
+        arm(plan(inputs, cachedOut, cachedIn, initialStatus))
         val (outgoing, incoming) = coroutineScope {
-            val out = async { analyzer.analyze(current) }
-            val inc = async { analyzer.analyze(next) }
+            val out = async { analyzer.analyzeOutcome(current) }
+            val inc = async { analyzer.analyzeOutcome(next) }
             out.await() to inc.await()
         }
-        arm(plan(inputs, outgoing, incoming))
+        val status = if (outgoing.noSource || incoming.noSource) TransitionAnalysisStatus.NO_SOURCE
+            else TransitionAnalysisStatus.FINISHED
+        arm(plan(inputs, outgoing.analysis, incoming.analysis, status))
     }
 
-    private fun plan(inputs: PlanInputs, outgoing: TrackAnalysis?, incoming: TrackAnalysis?): PlannedTransition {
+    private fun plan(
+        inputs: PlanInputs,
+        outgoing: TrackAnalysis?,
+        incoming: TrackAnalysis?,
+        analysisStatus: TransitionAnalysisStatus = TransitionAnalysisStatus.FINISHED,
+    ): PlannedTransition {
         val current = inputs.current!!
         val next = inputs.next!!
         return TransitionPlanner.plan(
@@ -156,11 +201,12 @@ class SongTransitionCoordinator(
             outgoing = outgoing,
             incomingMediaId = next.id,
             incomingAlbum = next.albumTitle,
-            incomingDurationMs = incoming?.durationMs ?: next.duration,
+            incomingDurationMs = next.duration.takeIf { it > 0L } ?: incoming?.durationMs ?: 0L,
             incoming = incoming,
             mode = inputs.preferences.mode,
             crossfadeSeconds = inputs.preferences.crossfadeSeconds,
             capability = player.transitionCapability,
+            analysisStatus = analysisStatus,
         )
     }
 

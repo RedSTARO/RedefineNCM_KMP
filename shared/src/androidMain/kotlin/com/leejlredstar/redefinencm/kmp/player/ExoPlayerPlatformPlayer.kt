@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
@@ -127,7 +128,7 @@ class ExoPlayerPlatformPlayer(
             _isPlaying.value = playing
             updateStateFromExo()
             if (playing) startPositionSync() else stopPositionSync()
-            if (playing && (armedPlan != null || blend != null)) ensureTransitionLoop()
+            if (playing && (requests.pending != null || blend != null)) ensureTransitionLoop()
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -143,8 +144,15 @@ class ExoPlayerPlatformPlayer(
             // (the container's duration was a little long): the blend is over, and the incoming
             // player takes over before this player's pause could be published as the app's.
             val running = blend ?: return
-            if (deck === running.outgoing && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
-                finishBlend(running)
+            if (deck === running.outgoing && !playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                if (!running.swapped && running.incoming.currentPosition < running.plan.incomingEntryMs) {
+                    abandonTransition() // An early EOF cannot promote the still-muted pre-roll.
+                } else {
+                    finishBlend(running)
+                }
+                // pauseAtEndOfMediaItems, not a user pause. If the standby could not take over,
+                // let the still-selected outgoing playlist advance normally instead of stalling.
+                if (deck === active) deck.play()
             }
         }
 
@@ -168,19 +176,23 @@ class ExoPlayerPlatformPlayer(
             val running = blend
             if (running != null && (deck === running.incoming || deck === running.outgoing)) {
                 abandonTransition()
-            } else if (deck === active && armedPlan != null) {
+            } else if (deck === active && requests.pending != null) {
                 abandonTransition()
             }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            // A short/bad incoming stream can roll into its following item before the blend
+            // ends (even another copy of the same song). It no longer owns this hand-over.
+            blend?.let { running ->
+                if (deck === running.incoming && deck.occurrenceWindowUid() != running.incomingWindow) {
+                    abandonTransition()
+                }
+            }
             if (deck !== active) return
             // A track change no blend made, from a session command or a track that ended before
             // its plan could start: the plan was for another pair, and a ramp must not carry on.
-            val plan = armedPlan
-            if (blend == null && plan != null && mediaItem?.mediaId != plan.outgoingMediaId) {
-                abandonTransition(dropPlan = true)
-            }
+            revalidateTransition()
             val isNewOccurrence = if (mediaItem != null) {
                 val currentWindowUid = deck.occurrenceWindowUid()
                 val shouldAdvance = shouldAdvanceMedia3PlaybackOccurrence(
@@ -203,6 +215,12 @@ class ExoPlayerPlatformPlayer(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            // Before the swap an incoming failure is speculative: keep the outgoing track at
+            // full volume with natural advance. A failure of the fading tail *after* the swap
+            // must not withdraw the next pair; an active failure remains the user's current error.
+            if (blend != null || requests.preparedWindows != null || (deck === active && requests.pending != null)) {
+                abandonTransition(dropPlan = deck === active || requests.preparedWindows != null)
+            }
             if (deck !== active) return
             // A stream that could not be resolved stops the player idle; the app shows ERROR
             // until play, next, previous or a queue row prepares it again.
@@ -276,9 +294,8 @@ class ExoPlayerPlatformPlayer(
     private var lastOccurrenceWindowUid: Any? = null
     private var explicitSelectionInProgress = false
 
-    private fun ExoPlayer.occurrenceWindowUid(): Any? {
+    private fun ExoPlayer.occurrenceWindowUid(index: Int = currentMediaItemIndex): Any? {
         val timeline = currentTimeline
-        val index = currentMediaItemIndex
         return if (index in 0 until timeline.windowCount) timeline.getWindow(index, Timeline.Window()).uid else null
     }
 
@@ -542,8 +559,7 @@ class ExoPlayerPlatformPlayer(
 
     override val transitionCapability: TransitionCapability = TransitionCapability.TEMPO_MATCHED
 
-    private var armedPlan: TransitionPlan? = null
-    private var preparedPlan: TransitionPlan? = null
+    private val requests = Media3TransitionRequests()
     private var blend: AndroidBlend? = null
     private var transitionJob: Job? = null
 
@@ -555,6 +571,8 @@ class ExoPlayerPlatformPlayer(
      */
     private class AndroidBlend(
         val plan: TransitionPlan,
+        val windows: Media3TransitionWindows,
+        val incomingWindow: Any,
         val incoming: ExoPlayer,
         val outgoing: ExoPlayer,
         val incomingInfo: MediaInfo?,
@@ -566,30 +584,28 @@ class ExoPlayerPlatformPlayer(
     }
 
     override fun armTransition(plan: TransitionPlan) {
-        if (blend != null) return
         val player = active
-        val next = nextWindowIndex(player)
-        if (player.currentMediaItem?.mediaId != plan.outgoingMediaId || next == C.INDEX_UNSET ||
-            player.getMediaItemAt(next).mediaId != plan.incomingMediaId
-        ) return
-        if (preparedPlan != null && preparedPlan != plan) discardPrepared()
-        armedPlan = plan
+        val windows = player.transitionWindows(plan) ?: return
+        val candidate = Media3TransitionRequest(windows, plan)
+        if (!requests.offer(candidate, player.currentPosition, beforeSwap = blend?.swapped == false)) return
+        // Analysis can revise entry, tempo and gains, but the standby always prepares at zero.
+        if (!requests.hasPreparedTrack) discardPrepared()
         ensureTransitionLoop()
     }
 
     override fun disarmTransition() {
-        if (blend != null) return
-        armedPlan = null
+        requests.clear()
         discardPrepared()
-        setSpeed(active, 1f)
+        if (blend == null) setSpeed(active, 1f)
     }
 
     private fun ensureTransitionLoop() {
         if (transitionJob?.isActive == true) return
         transitionJob = scope.launch {
-            while (isActive && transitionLoopShouldRun(armedPlan != null, blend != null, active.isPlaying)) {
-                tickTransition()
-                delay(TRANSITION_TICK_MS)
+            while (isActive && transitionLoopShouldRun(requests.pending != null, blend != null, active.isPlaying)) {
+                // The timeout is only an alarm. Pause, seek, rebuffer, queue edits and a busy
+                // main looper can all invalidate the old clock reading while this suspends.
+                delay(tickTransition())
             }
         }
     }
@@ -604,44 +620,56 @@ class ExoPlayerPlatformPlayer(
         )
     }
 
-    private suspend fun tickTransition() {
+    private fun ExoPlayer.transitionWindows(plan: TransitionPlan): Media3TransitionWindows? {
+        val next = nextWindowIndex(this)
+        if (currentMediaItem?.mediaId != plan.outgoingMediaId || next == C.INDEX_UNSET ||
+            getMediaItemAt(next).mediaId != plan.incomingMediaId
+        ) return null
+        return Media3TransitionWindows(occurrenceWindowUid() ?: return null, occurrenceWindowUid(next) ?: return null)
+    }
+
+    private fun tickTransition(): Long {
         blend?.let { running ->
             tickBlend(running)
-            return
+            return TRANSITION_TICK_MS
         }
-        val plan = armedPlan ?: return
+        val request = requests.pending ?: return TRANSITION_TICK_MS
         val player = active
-        if (player.currentMediaItem?.mediaId != plan.outgoingMediaId || !player.isPlaying) return
+        val plan = request.plan
         val position = player.currentPosition
-        val rate = plan.outgoingRateAt(position)
-        // The incoming player plays from the start of its track, so it starts early by its entry.
-        val blendStart = plan.startMs - (plan.incomingEntryMs * rate).toLong()
-        val tolerance = if (plan.kind == TransitionKind.BEAT_MATCHED) LATE_BEAT_MATCHED_MS else LATE_CROSSFADE_MS
-        if (position > blendStart + tolerance) {
-            // A seek, or a resume, landed past the point the blend had to start; the track plays
-            // out on its own rather than with its beats off the incoming ones.
-            armedPlan = null
-            discardPrepared()
-            setSpeed(player, 1f)
-            return
+        val untilStart = plan.wallMsUntilPreroll(position)
+        val other = inactiveDeck()?.takeIf { requests.hasPreparedTrack }
+        val incomingReady = other != null && other.playbackState == Player.STATE_READY && other.playerError == null
+        when (plan.startDecision(untilStart, player.isPlaying, incomingReady)) {
+            Media3BlendStart.EXPIRED -> disarmTransition()
+            Media3BlendStart.START -> {
+                if (other != null && player.transitionWindows(plan) == request.windows &&
+                    other.currentMediaItemIndex == nextWindowIndex(player) &&
+                    other.currentMediaItem?.mediaId == plan.incomingMediaId
+                ) {
+                    startBlend(request, other)
+                } else {
+                    disarmTransition()
+                }
+            }
+            Media3BlendStart.WAIT -> if (player.isPlaying) {
+                if (other == null && untilStart <= PREPARE_LEAD_MS) {
+                    if (player.transitionWindows(plan) != request.windows) disarmTransition() else prepareIncoming(request)
+                    // Constructing a deck and copying its playlist can cross the deadline too.
+                    return 1L
+                }
+                setSpeed(player, if (plan.changesTempo) quantizeRate(plan.outgoingRateAt(position)) else 1f)
+                if (untilStart > 0.0 && untilStart < TRANSITION_TICK_MS) return ceil(untilStart).toLong()
+            }
         }
-        if (preparedPlan != plan && position >= blendStart - PREPARE_LEAD_MS) prepareIncoming(plan)
-        if (plan.changesTempo && position >= plan.rampStartMs) setSpeed(player, quantizeRate(rate))
-        val untilStart = ((blendStart - position) / rate).toLong()
-        if (untilStart <= TRANSITION_TICK_MS) {
-            // Start on the millisecond rather than on the next tick: every millisecond late is a
-            // millisecond the beats start apart.
-            if (untilStart > 0) delay(untilStart)
-            if (armedPlan == plan && active === player) startBlend(plan)
-        }
+        return TRANSITION_TICK_MS
     }
 
     /** Loads the other player with the same playlist and play order, at the next track's start. */
-    private fun prepareIncoming(plan: TransitionPlan) {
+    private fun prepareIncoming(request: Media3TransitionRequest) {
         discardPrepared()
         val player = active
         val next = nextWindowIndex(player)
-        if (next == C.INDEX_UNSET || player.getMediaItemAt(next).mediaId != plan.incomingMediaId) return
         val other = if (player === primary) {
             secondary ?: buildDeck(ownsAudioFocus = false).also { secondary = it }
         } else {
@@ -656,35 +684,30 @@ class ExoPlayerPlatformPlayer(
         if (player.shuffleModeEnabled && playOrderWindowIndices.size == items.size) {
             other.setShuffleOrder(CurrentFirstShuffleOrder.of(playOrderWindowIndices))
         }
+        requests.preparedWindows = request.windows
         other.prepare()
-        preparedPlan = plan
     }
 
     private fun inactiveDeck(): ExoPlayer? = if (active === primary) secondary else primary
 
-    private fun startBlend(plan: TransitionPlan) {
-        armedPlan = null
-        val other = inactiveDeck()?.takeIf { preparedPlan == plan && it.playbackState == Player.STATE_READY }
-        preparedPlan = null
-        if (other == null) {
-            // The next track was not ready in time; the current one plays out at its own tempo.
-            discardPrepared()
-            setSpeed(active, 1f)
-            return
-        }
+    private fun startBlend(request: Media3TransitionRequest, other: ExoPlayer) {
+        val incomingWindow = other.occurrenceWindowUid() ?: return disarmTransition()
         val outgoing = active
-        // Played out, the outgoing track must stop rather than roll into the next item, which the
-        // incoming player is already playing.
-        outgoing.pauseAtEndOfMediaItems = true
-        other.volume = 0f
-        other.play()
+        requests.clear()
+        requests.preparedWindows = null // The running blend, not the next request, now owns this deck.
+        // Install ownership before play(): any synchronous Media3 callback must see the blend.
         blend = AndroidBlend(
-            plan = plan,
+            plan = request.plan,
+            windows = request.windows,
+            incomingWindow = incomingWindow,
             incoming = other,
             outgoing = outgoing,
             incomingInfo = other.currentMediaItem?.info(),
             outgoingInfo = outgoing.currentMediaItem?.info(),
         ).also { it.outgoingRate = outgoing.playbackParameters.speed }
+        outgoing.pauseAtEndOfMediaItems = true
+        other.volume = 0f
+        other.play()
     }
 
     private fun tickBlend(blend: AndroidBlend) {
@@ -694,6 +717,21 @@ class ExoPlayerPlatformPlayer(
         // pre-roll, and before that nothing of it sounds.
         val beforeEntry = incomingPosition < plan.incomingEntryMs
         val elapsedMs = (incomingPosition - plan.incomingEntryMs).coerceAtLeast(0L)
+        val step = plan.blendStep(
+            elapsedMs, blend.swapped,
+            incomingPlaying = blend.incoming.isPlaying && blend.incoming.playerError == null,
+            outgoingPlaying = blend.outgoing.isPlaying,
+            outgoingEnded = blend.outgoing.playbackState == Player.STATE_ENDED,
+            beforeEntry = beforeEntry,
+        )
+        if (step == Media3BlendStep.KEEP_CURRENT) {
+            abandonTransition()
+            return
+        }
+        if (step == Media3BlendStep.FINISH) {
+            finishBlend(blend)
+            return
+        }
         val gains = plan.gainsAt(elapsedMs)
         val userVolume = _volume.value
         blend.outgoing.volume = userVolume * gains.outgoing
@@ -712,14 +750,10 @@ class ExoPlayerPlatformPlayer(
                 blend.outgoingRate = quantizeRate(plan.outgoingRateAt(position))
                 setSpeed(blend.outgoing, blend.outgoingRate)
             }
-        } else {
+        } else if (plan.kind == TransitionKind.BEAT_MATCHED) {
             keepBeatsTogether(blend, elapsedMs)
         }
-        if (!blend.swapped && elapsedMs >= plan.swapAfterMs) swapToIncoming(blend)
-        if (this.blend !== blend) return
-        val outgoingDone = blend.outgoing.playbackState == Player.STATE_ENDED ||
-            blend.outgoing.currentMediaItem?.mediaId != plan.outgoingMediaId
-        if (elapsedMs >= plan.overlapMs || outgoingDone) finishBlend(blend)
+        if (step == Media3BlendStep.SWAP) swapToIncoming(blend)
     }
 
     /**
@@ -750,7 +784,9 @@ class ExoPlayerPlatformPlayer(
     /** The incoming player becomes the active one, and everything that follows the queue with it. */
     private fun swapToIncoming(blend: AndroidBlend) {
         val incoming = blend.incoming
-        if (incoming.currentMediaItem?.mediaId != blend.plan.incomingMediaId) {
+        if (!incoming.isPlaying || incoming.playerError != null ||
+            incoming.occurrenceWindowUid() != blend.incomingWindow || blend.outgoing.transitionWindows(blend.plan) != blend.windows
+        ) {
             abandonTransition()
             return
         }
@@ -797,24 +833,17 @@ class ExoPlayerPlatformPlayer(
         }
         active.pauseAtEndOfMediaItems = false
         setSpeed(active, 1f)
-        if (dropPlan || running != null) {
-            armedPlan = null
-            discardPrepared()
-        }
+        if (dropPlan) disarmTransition()
     }
 
-    /** After a queue change that keeps the current track: drop a plan for a pair that is gone. */
+    /** After a queue change: compare actual occurrences (including adjacent equal media IDs). */
     private fun revalidateTransition() {
-        val player = active
-        val next = nextWindowIndex(player).takeIf { it != C.INDEX_UNSET }?.let { player.getMediaItemAt(it).mediaId }
         val running = blend
-        if (running != null && !running.swapped && running.plan.incomingMediaId != next) abandonTransition()
-        val plan = armedPlan ?: return
-        if (plan.outgoingMediaId != player.currentMediaItem?.mediaId || plan.incomingMediaId != next) {
-            armedPlan = null
-            discardPrepared()
-            if (blend == null) setSpeed(player, 1f)
+        if (running != null && !running.swapped && active.transitionWindows(running.plan) != running.windows) {
+            abandonTransition()
         }
+        val request = requests.pending ?: return
+        if (active.transitionWindows(request.plan) != request.windows) disarmTransition()
     }
 
     /** Applies a queue edit to the other player too while it holds a copy of the playlist. */
@@ -822,16 +851,16 @@ class ExoPlayerPlatformPlayer(
         val running = blend
         val other = when {
             running != null -> running.incoming.takeIf { !running.swapped }
-            preparedPlan != null -> inactiveDeck()
+            requests.preparedWindows != null -> inactiveDeck()
             else -> null
         } ?: return
         if (other.mediaItemCount > 0) edit(other)
     }
 
     private fun discardPrepared() {
-        preparedPlan = null
-        val other = inactiveDeck()
-        if (other != null && blend?.incoming !== other && blend?.outgoing !== other) emptyDeck(other)
+        if (requests.preparedWindows == null) return
+        requests.preparedWindows = null
+        inactiveDeck()?.let(::emptyDeck)
     }
 
     private fun emptyDeck(deck: ExoPlayer) {
@@ -887,14 +916,6 @@ class ExoPlayerPlatformPlayer(
 
         /** How long before a blend its incoming track is loaded: a CDN round trip plus buffering. */
         const val PREPARE_LEAD_MS = 12_000L
-
-        /**
-         * How late a blend may still start. Starting late puts the incoming beats that far behind,
-         * which the phase nudge takes a while to pull in, so a beat-matched blend tolerates little;
-         * a crossfade has no beats to line up.
-         */
-        const val LATE_BEAT_MATCHED_MS = 40L
-        const val LATE_CROSSFADE_MS = 1_000L
     }
 }
 

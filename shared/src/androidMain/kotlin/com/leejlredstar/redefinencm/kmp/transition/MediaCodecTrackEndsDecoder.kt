@@ -117,7 +117,10 @@ private class TrackReader(
     private val info = MediaCodec.BufferInfo()
 
     init {
-        extractor.setDataSource(context, Uri.parse(url), emptyMap())
+        // Let DefaultDataSource own and reopen the URI on seeks, as playback does. Media3
+        // 1.10.1's Context/Uri overload closes the MediaStore descriptor after sniffing it;
+        // subsequent reads then look like an ordinary EOF, often after less than a second.
+        extractor.setDataSource(Uri.parse(url), 0L)
         val track = (0 until extractor.trackCount).firstOrNull { index ->
             extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
         } ?: run {

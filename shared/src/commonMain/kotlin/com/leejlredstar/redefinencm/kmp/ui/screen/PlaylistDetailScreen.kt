@@ -85,6 +85,7 @@ fun PlaylistDetailScreen(
     player: PlatformPlayer = koinInject(),
     settings: PlatformSettings = koinInject(),
     localLibrary: LocalLibraryViewModel = koinInject(),
+    isActive: Boolean = true,
 ) {
     val detail by viewModel.playlistDetail.collectAsState()
     val tracks by viewModel.playlistSongs.collectAsState()
@@ -130,6 +131,23 @@ fun PlaylistDetailScreen(
         viewModel.updatePlaylistPlaycount(playlistId)
     }
 
+    // The shared view model may already be refreshing or displaying another playlist when
+    // a confirmation click arrives. Validate both the identity and the source snapshot again.
+    val smartMix = rememberSmartPlaylistAction(
+        tracks = queueItems,
+        player = player,
+        active = isActive && playlist != null && !loading,
+        sourceStillCurrent = {
+            viewModel.playlistDetail.value?.playlist == playlist &&
+                viewModel.playlistSongs.value == tracks && !viewModel.playlistLoading.value
+        },
+        onPlay = { arranged ->
+            PlaybackSource.set(playlistSourceLabel(playlist?.name))
+            player.setQueue(arranged, 0)
+            viewModel.updatePlaylistPlaycount(playlistId)
+        },
+    )
+
     // While the songs load, their count is not known yet; it is not 0.
     val trackCountText = playlist?.trackCount?.takeIf { it > 0L }?.let { strings.playlistSongCount(it) }
         ?: tracks?.let { strings.playlistSongCount(songs.size) }
@@ -166,6 +184,11 @@ fun PlaylistDetailScreen(
                         { localLibrary.requestAddition(queueItems, suggestedName = title) }
                     } else null,
                 )
+            }
+        }
+        if (smartMix != null) {
+            item(key = "playlist-smart-mix") {
+                SmartPlaylistButton(smartMix, Modifier.padding(horizontal = LocalExpressivePageGutter.current))
             }
         }
         if (hasCachedContent) {
@@ -217,7 +240,7 @@ fun PlaylistDetailScreen(
             }
             else -> itemsIndexed(
                 items = songs,
-                key = { _, song -> song.id },
+                key = { index, song -> "${song.id}:$index" },
             ) { index, song ->
                 SongRow(
                     index = index,

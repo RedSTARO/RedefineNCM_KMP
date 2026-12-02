@@ -98,8 +98,30 @@ data class BeatTiming(val downbeatMs: Double, val periodMs: Double, val beatsPer
     fun beatsAt(positionMs: Double): Double = (positionMs - downbeatMs) / periodMs
 }
 
-/** Why a plan came out the way it did, kept for the diagnostics line in Settings. */
-data class PlannedTransition(val plan: TransitionPlan?, val note: String)
+/** Information not carried by a nullable analysis: is it still coming, or was its source missing? */
+enum class TransitionAnalysisStatus { PENDING, NO_SOURCE, FINISHED }
+
+/** Why this pair will be left alone or has a particular blend planned; not a playback event. */
+enum class TransitionPlanReason {
+    OFF,
+    UNSUPPORTED,
+    DURATION_UNKNOWN,
+    TRACK_TOO_SHORT,
+    CONTINUOUS_ALBUM,
+    FIXED_CROSSFADE,
+    ANALYSIS_PENDING,
+    NO_ANALYSIS_SOURCE,
+    ANALYSIS_INCOMPLETE,
+    FIXED_TEMPO,
+    BEATS_UNSUITABLE,
+    BEAT_MATCHED,
+    LOCAL_RHYTHM_MATCHED,
+}
+
+data class PlannedTransition(val plan: TransitionPlan?, val reason: TransitionPlanReason) {
+    /** Diagnostic text for the audio-render harness; Settings localizes [reason] instead. */
+    val note: String get() = reason.name
+}
 
 /**
  * Chooses where and how two tracks hand over. Pure: the same inputs give the same plan, which
@@ -114,6 +136,8 @@ object TransitionPlanner {
     private const val MIN_BLEND_MS = 4_000.0
     private const val MAX_BLEND_MS = 24_000.0
     private const val GAPLESS_EDGE_MS = 400L
+    // Allow for encoder padding and small duration differences between playback and analysis copies.
+    private const val DURATION_TOLERANCE_MS = 1_000L
 
     fun plan(
         outgoingMediaId: String,
@@ -127,12 +151,14 @@ object TransitionPlanner {
         mode: SongTransitionMode,
         crossfadeSeconds: Long,
         capability: TransitionCapability,
+        analysisStatus: TransitionAnalysisStatus = TransitionAnalysisStatus.FINISHED,
     ): PlannedTransition {
-        if (mode == SongTransitionMode.OFF || capability == TransitionCapability.NONE) {
-            return PlannedTransition(null, "off")
+        if (mode == SongTransitionMode.OFF) return PlannedTransition(null, TransitionPlanReason.OFF)
+        if (capability == TransitionCapability.NONE) return PlannedTransition(null, TransitionPlanReason.UNSUPPORTED)
+        if (outgoingDurationMs in 1 until MIN_TRACK_MS || incomingDurationMs in 1 until MIN_TRACK_MS) {
+            return PlannedTransition(null, TransitionPlanReason.TRACK_TOO_SHORT)
         }
-        if (outgoingDurationMs < MIN_TRACK_MS) return PlannedTransition(null, "outgoing too short")
-        if (incomingDurationMs in 1 until MIN_TRACK_MS) return PlannedTransition(null, "incoming too short")
+        if (outgoingDurationMs <= 0L) return PlannedTransition(null, TransitionPlanReason.DURATION_UNKNOWN)
 
         if (mode == SongTransitionMode.CROSSFADE) {
             val overlap = limitOverlap(
@@ -143,29 +169,39 @@ object TransitionPlanner {
             val start = outgoingDurationMs - overlap
             return PlannedTransition(
                 crossfade(outgoingMediaId, incomingMediaId, start, 0L, overlap),
-                "crossfade ${overlap}ms",
+                TransitionPlanReason.FIXED_CROSSFADE,
             )
         }
 
-        val tail = outgoing?.tail
-        val head = incoming?.head
-        val outEnd = tail?.energy?.lastAudibleEndMs()?.coerceAtMost(outgoingDurationMs) ?: outgoingDurationMs
-        val inStart = head?.energy?.firstAudibleMs() ?: 0L
+        // A preview or failed seek can yield the head again as the tail. Never cut playback
+        // short using the last audible moment of a window that didn't actually reach its end.
+        val tail = outgoing?.tail?.takeIf {
+            it.energy.levelsDb.isNotEmpty() && abs(it.energy.endMs - outgoingDurationMs) <= DURATION_TOLERANCE_MS
+        }
+        val head = incoming?.takeIf {
+            incomingDurationMs <= 0L || abs(it.durationMs - incomingDurationMs) <= DURATION_TOLERANCE_MS
+        }?.head?.takeIf { it.energy.levelsDb.isNotEmpty() }
+        val audibleEnd = tail?.energy?.lastAudibleEndMs()?.coerceAtMost(outgoingDurationMs)
+        val audibleStart = head?.energy?.firstAudibleMs()
         val fadeStart = tail?.energy?.fadeOutStartMs()
 
         // An album that plays straight through (a live record, a concept album) is heard as one
         // piece; blending its tracks would cut into it. Same album, no silence either side, no
         // fade: leave the hand-over to the player's own gapless advance.
-        if (tail != null && head != null &&
+        if (audibleEnd != null && audibleStart != null &&
             outgoingAlbum.isNotBlank() && outgoingAlbum == incomingAlbum &&
-            outgoingDurationMs - outEnd < GAPLESS_EDGE_MS && inStart < GAPLESS_EDGE_MS && fadeStart == null
+            outgoingDurationMs - audibleEnd < GAPLESS_EDGE_MS && audibleStart < GAPLESS_EDGE_MS && fadeStart == null
         ) {
-            return PlannedTransition(null, "continuous album")
+            return PlannedTransition(null, TransitionPlanReason.CONTINUOUS_ALBUM)
         }
 
+        val outEnd = audibleEnd ?: outgoingDurationMs
+        val inStart = audibleStart ?: 0L
         if (capability == TransitionCapability.TEMPO_MATCHED) {
-            beatMatched(outgoingMediaId, incomingMediaId, tail, head, outEnd, inStart, incomingDurationMs)
-                ?.let { return PlannedTransition(it, "beat matched") }
+            beatMatched(outgoingMediaId, incomingMediaId, tail, head, outEnd, inStart, incomingDurationMs)?.let {
+                val local = tail?.gridSource == BeatGridSource.LOCAL_RHYTHM || head?.gridSource == BeatGridSource.LOCAL_RHYTHM
+                return PlannedTransition(it, if (local) TransitionPlanReason.LOCAL_RHYTHM_MATCHED else TransitionPlanReason.BEAT_MATCHED)
+            }
         }
 
         val keysClash = keysClash(tail?.key, head?.key)
@@ -187,10 +223,16 @@ object TransitionPlanner {
             val onBeat = inGrid.downbeatAtOrAfterMs(inStart.toDouble()).toLong()
             if (onBeat - inStart <= 1_000L) entry = onBeat
         }
-        return PlannedTransition(
-            crossfade(outgoingMediaId, incomingMediaId, start, entry, overlap),
-            if (keysClash) "short crossfade, keys clash" else "crossfade",
-        )
+        val reason = when {
+            analysisStatus == TransitionAnalysisStatus.PENDING -> TransitionPlanReason.ANALYSIS_PENDING
+            analysisStatus == TransitionAnalysisStatus.NO_SOURCE -> TransitionPlanReason.NO_ANALYSIS_SOURCE
+            tail == null || head == null -> TransitionPlanReason.ANALYSIS_INCOMPLETE
+            capability == TransitionCapability.CROSSFADE -> TransitionPlanReason.FIXED_TEMPO
+            (tail.grid == null && outgoing?.beatAccelerator == null) ||
+                (head.grid == null && incoming?.beatAccelerator == null) -> TransitionPlanReason.ANALYSIS_INCOMPLETE
+            else -> TransitionPlanReason.BEATS_UNSUITABLE
+        }
+        return PlannedTransition(crossfade(outgoingMediaId, incomingMediaId, start, entry, overlap), reason)
     }
 
     private fun beatMatched(
@@ -204,6 +246,8 @@ object TransitionPlanner {
     ): TransitionPlan? {
         val outGrid = tail?.grid ?: return null
         val inGrid = head?.grid ?: return null
+        // Getting the pulse to line up does not align the following downbeats in mixed meter.
+        if (outGrid.beatsPerBar != inGrid.beatsPerBar) return null
         if (outGrid.confidence < MIN_GRID_CONFIDENCE || inGrid.confidence < MIN_GRID_CONFIDENCE) return null
         if (outGrid.downbeatConfidence < MIN_DOWNBEAT_CONFIDENCE ||
             inGrid.downbeatConfidence < MIN_DOWNBEAT_CONFIDENCE
