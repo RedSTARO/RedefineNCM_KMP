@@ -625,16 +625,23 @@ jobs:
       - name: Verify iOS native crypto test results
         run: python3 scripts/check_native_crypto_tests.py shared/build/test-results/iosSimulatorArm64Test
 
-      # Both slices must still pass the full release optimizer. Kotlin 2.4 runs the native
-      # linker inside the Gradle process by default. Separate steps alone would reuse that
-      # process (and its heap) across the debug test link and both optimized links.
+      - name: Give the Kotlin/Native release linker enough heap
+        # Kotlin 2.4 links in the Gradle JVM. At 4 GiB, static-initializer analysis
+        # spent 37 minutes in full GC before reaching LLVM (run 46960845175).
+        # Scope this to the remaining steps on this runner, including Gradle inside Xcode.
+        run: |
+          gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$gradle_home"
+          printf '\norg.gradle.jvmargs=-Xmx6g -Dfile.encoding=UTF-8\n' >> "$gradle_home/gradle.properties"
+
+      # Retain both fully optimized slices, but never run the two links in the same JVM.
       - name: Link optimized iOS simulator framework
         timeout-minutes: 45
-        run: bash scripts/link_ci_ios_framework.sh iosSimulatorArm64
+        run: ./gradlew --no-daemon --max-workers=1 --console=plain :shared:linkReleaseFrameworkIosSimulatorArm64
 
       - name: Link optimized iOS device framework
         timeout-minutes: 45
-        run: bash scripts/link_ci_ios_framework.sh iosArm64
+        run: ./gradlew --no-daemon --max-workers=1 --console=plain :shared:linkReleaseFrameworkIosArm64
 
       - name: Compile iOS app and Live Activity widget
         # Release drives Swift whole-module optimization and makes the Gradle build
