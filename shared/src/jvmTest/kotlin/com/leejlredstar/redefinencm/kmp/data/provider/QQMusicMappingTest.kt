@@ -153,19 +153,19 @@ class QQMusicMappingTest {
             )
         }
         assertEquals(listOf(1, 2, 3), requestedPages)
-        assertEquals(listOf("m1", "m2", "m3"), pages.flatMap { it.songs }.map { it.mid })
+        assertEquals(listOf("m1", "m2", "m3"), assertNotNull(pages).flatMap { it.songs }.map { it.mid })
 
         // A gateway that never clears `hasmore` must not be paged forever.
         val capped = collectQQPlaylistPages(maxPages = 2) { page ->
             QQSonglistDetail(songs = listOf(QQSong(mid = "m$page")), hasmore = 1)
         }
-        assertEquals(2, capped.size)
+        assertNull(capped)
 
-        // A failed later page keeps the pages already read rather than dropping the playlist.
+        // A failed later page is not reported as a complete playlist.
         val partial = collectQQPlaylistPages(maxPages = 10) { page ->
             if (page == 1) QQSonglistDetail(songs = listOf(QQSong(mid = "m1")), hasmore = 1) else null
         }
-        assertEquals(1, partial.size)
+        assertNull(partial)
     }
 
     @Test
@@ -336,4 +336,18 @@ class QQMusicMappingTest {
         id = if (provider == "qq") ProviderItemId.qq(title) else ProviderItemId.netease(1),
         title = title,
     )
+    @Test
+    fun completeQQPlaylistCanExceedTwoThousandAndCountMustAgree() = runTest {
+        val pages = collectQQPlaylistPages(maxPages = 20) { page ->
+            val start = (page - 1) * 200
+            QQSonglistDetail(
+                total = 2_001,
+                hasmore = if (page < 11) 1 else 0,
+                songs = List(if (page == 11) 1 else 200) { QQSong(mid = "m${start + it}") },
+            )
+        }
+        assertEquals(2_001, assertNotNull(pages).sumOf { it.songs.size })
+        assertNull(collectQQPlaylistPages(20) { QQSonglistDetail(total = 2, songs = listOf(QQSong(mid = "m1"))) })
+        assertNull(collectQQPlaylistPages(20) { QQSonglistDetail(hasmore = 1, songs = listOf(QQSong(mid = "m1"))) })
+    }
 }

@@ -8,7 +8,7 @@ import com.leejlredstar.redefinencm.kmp.data.api.dto.SongDetailSongs
 import com.leejlredstar.redefinencm.kmp.lyric.LyricQuery
 import com.leejlredstar.redefinencm.kmp.lyric.LyricResolution
 import com.leejlredstar.redefinencm.kmp.lyric.LyricResolver
-import com.leejlredstar.redefinencm.kmp.lyric.LyricSourceMode
+import com.leejlredstar.redefinencm.kmp.lyric.LyricSourceModeGate
 import com.leejlredstar.redefinencm.kmp.util.DownloadRequestItem
 import com.leejlredstar.redefinencm.kmp.util.DownloadScanResult
 import com.leejlredstar.redefinencm.kmp.util.DownloadedSongSnapshot
@@ -36,7 +36,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -191,6 +190,7 @@ class SongDownloadManager(
     private val settings: PlatformSettings,
     private val lyricResolver: LyricResolver,
     private val localMediaAssets: LocalMediaAssets,
+    private val lyricSourceModeGate: LyricSourceModeGate,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _tasks = MutableStateFlow<List<SongDownloadTask>>(emptyList())
@@ -216,7 +216,7 @@ class SongDownloadManager(
     private val activeExecution = MutableStateFlow<ActiveDownloadExecution?>(null)
     private val workerStartMutex = Mutex()
     private val syncMutex = Mutex()
-    private val persistenceMutex = Mutex()
+    private val queuePersistence = DownloadQueuePersistence(repo::getDownloadQueue, repo::saveDownloadQueue)
     private val assetJobsMutex = Mutex()
     private val assetJobs = mutableMapOf<Long, Job>()
     private val assetSaveSemaphore = Semaphore(MAX_CONCURRENT_ASSET_SAVES)
@@ -238,7 +238,8 @@ class SongDownloadManager(
             scope.launch { restorePersistedQueue() }
             scope.launch {
                 restoreCompleted.await()
-                _tasks.drop(1).collect {
+                if (!queuePersistence.canWrite()) return@launch
+                _tasks.collect {
                     persistenceRequests.trySend(Unit)
                 }
             }
@@ -259,6 +260,7 @@ class SongDownloadManager(
         scope.launch {
             try {
                 restoreCompleted.await()
+                if (persistentDownloadQueueSupported && !queuePersistence.canWrite()) return@launch
                 val songs = repo.getPlaylistTrackAllOnce(playlistId)?.songs.orEmpty()
                 enqueueResolvedSongs(songs, playlistId)
             } finally {
@@ -305,9 +307,17 @@ class SongDownloadManager(
                 canReactivateDownloadTask(song.id, destructiveTaskIds.value)
             }
             if (acceptedSongs.isEmpty()) return@withLock false
+            if (persistentDownloadQueueSupported && !queuePersistence.canWrite()) return@withLock false
             val localFiles = when (val scan = DownloadedSongsCache.refreshSnapshots()) {
                 is DownloadScanResult.Success -> scan.snapshots.associateBy { it.id }
-                is DownloadScanResult.Failure -> DownloadedSongsCache.snapshot()
+                is DownloadScanResult.Failure -> {
+                    // The cache may be stale or contain only in-process publications. It cannot
+                    // prove absence (Deleted) or that an existing file can replace a new task.
+                    _localLibrarySyncState.value = LocalLibrarySyncState.Error(
+                        scan.message.ifBlank { strings.localLibraryReadFailed },
+                    )
+                    return@withLock false
+                }
             }
             val localAssets = inspectLocalAssets(
                 acceptedSongs.mapNotNull { song -> song.id.takeIf { it in localFiles } },
@@ -565,11 +575,7 @@ class SongDownloadManager(
                     _tasks.update { tasks ->
                         tasks.map { task ->
                             when {
-                                task.id != taskId -> syncDownloadTaskWithLocalLibrary(
-                                    task = task,
-                                    snapshot = localFiles[task.id],
-                                    songDetail = null,
-                                )
+                                task.id != taskId -> task
                                 task.id !in localFiles -> if (assetDeleteFailure == null) {
                                     markDownloadTaskDeleted(
                                         task = task,
@@ -693,7 +699,7 @@ class SongDownloadManager(
     fun syncWithLocalLibrary() {
         if (localLibrarySyncJob?.isActive == true) return
         localLibrarySyncJob = scope.launch {
-            restoreCompleted.await()
+            if (!awaitRestored()) return@launch
             _localLibrarySyncState.value = LocalLibrarySyncState.Syncing
             try {
                 val failureMessage = syncMutex.withLock {
@@ -714,8 +720,9 @@ class SongDownloadManager(
         }
     }
 
-    suspend fun awaitRestored() {
+    suspend fun awaitRestored(): Boolean {
         restoreCompleted.await()
+        return !persistentDownloadQueueSupported || queuePersistence.canWrite()
     }
 
     /** Forces the latest Android queue snapshot to durable storage before its service stops. */
@@ -726,43 +733,33 @@ class SongDownloadManager(
 
     private suspend fun restorePersistedQueue() {
         try {
-            val restored = repo.getDownloadQueue().fold(
-                onSuccess = { queue -> queue?.toDownloadTasks().orEmpty() },
-                onFailure = { failure ->
-                    _persistenceError.value = failure.message ?: strings.downloadQueueRestoreFailed
-                    emptyList()
-                },
+            queuePersistence.restore().fold(
+                onSuccess = { _tasks.value = it },
+                onFailure = { _persistenceError.value = it.message ?: strings.downloadQueueRestoreFailed },
             )
-            _tasks.value = recoverPersistedDownloadTasks(restored)
         } catch (cancelled: CancellationException) {
             restoreCompleted.completeExceptionally(cancelled)
             throw cancelled
-        } catch (failure: Throwable) {
-            _tasks.value = emptyList()
-            _persistenceError.value = failure.message ?: strings.downloadQueueRestoreFailed
         } finally {
-            if (!restoreCompleted.isCompleted) restoreCompleted.complete(Unit)
+            restoreCompleted.complete(Unit)
         }
 
-        if (_tasks.value.any { it.status == DownloadTaskStatus.Queued }) {
-            ensureWorker()
-        }
+        if (_tasks.value.any { it.status == DownloadTaskStatus.Queued }) ensureWorker()
     }
 
     private suspend fun persistCurrentQueue(): Boolean {
         if (!persistentDownloadQueueSupported) return true
-        return persistenceMutex.withLock {
-            repo.saveDownloadQueue(_tasks.value.toPersistedDownloadQueue()).fold(
-                onSuccess = {
-                    _persistenceError.value = null
-                    true
-                },
-                onFailure = { failure ->
-                    _persistenceError.value = failure.message ?: strings.downloadQueueSaveFailed
-                    false
-                },
-            )
-        }
+        if (!queuePersistence.canWrite()) return false
+        return queuePersistence.persist { _tasks.value }.fold(
+            onSuccess = {
+                _persistenceError.value = null
+                true
+            },
+            onFailure = { failure ->
+                _persistenceError.value = failure.message ?: strings.downloadQueueSaveFailed
+                false
+            },
+        )
     }
 
     private fun persistStructuralChange() {
@@ -774,6 +771,7 @@ class SongDownloadManager(
     }
 
     private suspend fun reconcileWithLocalLibrary(): String? {
+        val beforeScan = _tasks.value.associateBy { it.id }
         val localFiles = when (val scan = DownloadedSongsCache.refreshSnapshots()) {
             is DownloadScanResult.Failure ->
                 return scan.message.ifBlank { strings.localLibraryReadFailed }
@@ -795,6 +793,7 @@ class SongDownloadManager(
                 localFiles = localFiles,
                 songDetails = localOnlyDetails,
                 localAssets = localAssets,
+                beforeScan = beforeScan,
             )
         }
         return null
@@ -1073,12 +1072,8 @@ class SongDownloadManager(
 
     private suspend fun saveLyricAsset(task: SongDownloadTask): LocalLyricAssetResult {
         return try {
-            val mode = LyricSourceMode.fromStoredWireValue(
-                settings.getStringAsync(
-                    SettingKeys.LYRIC_SOURCE_MODE,
-                    LyricSourceMode.DEFAULT.wireValue,
-                ),
-            )
+            lyricSourceModeGate.initialize(settings)
+            val mode = lyricSourceModeGate.awaitMode()
             when (
                 val resolution = lyricResolver.resolveLatest(
                     query = LyricQuery(
@@ -1093,7 +1088,7 @@ class SongDownloadManager(
                 )
             ) {
                 is LyricResolution.Found -> {
-                    val snapshot = localMediaAssets.saveLyrics(task.id, resolution.document)
+                    val snapshot = localMediaAssets.saveLyrics(task.id, resolution.document) { lyricSourceModeGate.allows(resolution.document.source) }
                     LocalLyricAssetResult(
                         status = DownloadLyricStatus.Saved,
                         format = snapshot.lyricFormat,
@@ -1101,7 +1096,7 @@ class SongDownloadManager(
                     )
                 }
                 is LyricResolution.Untimed -> {
-                    val snapshot = localMediaAssets.saveLyrics(task.id, resolution.document)
+                    val snapshot = localMediaAssets.saveLyrics(task.id, resolution.document) { lyricSourceModeGate.allows(resolution.document.source) }
                     LocalLyricAssetResult(
                         status = DownloadLyricStatus.Saved,
                         format = snapshot.lyricFormat,
@@ -1409,10 +1404,13 @@ internal fun reconcileDownloadTasksWithLocalLibrary(
     localFiles: Map<Long, DownloadedSongSnapshot>,
     songDetails: Map<Long, SongDetailSongs> = emptyMap(),
     localAssets: Map<Long, LocalMediaAssetSnapshot> = emptyMap(),
+    beforeScan: Map<Long, SongDownloadTask>? = null,
 ): List<SongDownloadTask> {
     val merged = linkedMapOf<Long, SongDownloadTask>()
     tasks.forEach { task ->
-        merged[task.id] = syncDownloadTaskWithLocalLibrary(
+        // The worker may have completed a new occurrence while metadata/assets were loading.
+        merged[task.id] = if (beforeScan != null && beforeScan[task.id] != task) task else
+            syncDownloadTaskWithLocalLibrary(
             task = task,
             snapshot = localFiles[task.id],
             songDetail = songDetails[task.id],

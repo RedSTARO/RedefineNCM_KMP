@@ -1,10 +1,16 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package com.leejlredstar.redefinencm.kmp.data.db
 
 import com.leejlredstar.redefinencm.kmp.data.local.LocalLibraryStore
 import com.leejlredstar.redefinencm.kmp.player.MediaInfo
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -20,7 +26,11 @@ class BrowserStorageQuotaTest {
             check(!blocked)
             return values.keys.toList()
         }
-        override fun get(key: String): String? = values[key]
+        var beforeRead: (String) -> Unit = {}
+        override fun get(key: String): String? {
+            beforeRead(key)
+            return values[key]
+        }
         override fun set(key: String, value: String) {
             check(!blocked)
             check(values.filterKeys { it != key }.values.sumOf { it.length } + value.length <= capacity)
@@ -240,22 +250,87 @@ class BrowserStorageQuotaTest {
         AppDatabase(BrowserStorageSqlDriver(storage)).assertUserData()
     }
 
-    /**
-     * Two tabs share one storage. A change made in the tab that loaded first must not write the
-     * other tab's newer playlists away.
-     */
     @Test
-    fun twoTabsEditingTheLibraryKeepEachOthersChanges() = runTest {
+    fun secondTabAttemptsEditWhileFirstIsBetweenReadAndWrite() = runTest {
         val storage = LimitedStorage()
-        val tabA = LocalLibraryStore(AppDatabase(BrowserStorageSqlDriver(storage)))
+        val afterRead = CompletableDeferred<Unit>()
+        val allowCommit = CompletableDeferred<Unit>()
+        val tabA = LocalLibraryStore(AppDatabase(BrowserStorageSqlDriver(storage)), beforeCommit = {
+            afterRead.complete(Unit)
+            allowCommit.await()
+        })
         val tabB = LocalLibraryStore(AppDatabase(BrowserStorageSqlDriver(storage)))
         tabA.snapshot()
-
-        tabB.createPlaylist("Workout").getOrThrow()
-        tabA.setFavorite(MediaInfo(id = "1", title = "Song", artist = "Artist"), favorite = true).getOrThrow()
+        tabB.snapshot()
+        var readByB = false
+        val editA = async { tabA.createPlaylist("Workout") }
+        afterRead.await()
+        storage.beforeRead = { key -> if (key == BrowserStorageSqlDriver.LOCAL_LIBRARY_KEY) readByB = true }
+        val editB = async(start = CoroutineStart.UNDISPATCHED) {
+            tabB.setFavorite(MediaInfo(id = "1", title = "Song", artist = "Artist"), favorite = true)
+        }
+        try {
+            // Round-trip an unrelated real browser lock; this lets a wrongly released lock
+            // wake B before A is allowed to commit, instead of just testing sequential writes.
+            nextBrowserLockTurn()
+            assertFalse(readByB)
+            assertFalse(editB.isCompleted)
+        } finally {
+            allowCommit.complete(Unit)
+        }
+        editA.await().getOrThrow()
+        editB.await().getOrThrow()
 
         val third = LocalLibraryStore(AppDatabase(BrowserStorageSqlDriver(storage))).snapshot()
-        assertTrue(third.userPlaylists.any { it.name == "Workout" }, third.toString())
-        assertEquals(1, third.favorites?.tracks?.size)
+        assertEquals(listOf("Workout"), third.userPlaylists.map { it.name })
+        assertEquals(listOf("ncm:1"), third.favorites?.tracks?.map { it.key })
+    }
+
+    @Test
+    fun cancelledWaitingAndAcquiredLocksCannotWriteOrBlockASubsequentTab() = runTest {
+        val storage = LimitedStorage()
+        val beforeCommit = CompletableDeferred<Unit>()
+        val held = LocalLibraryStore(AppDatabase(BrowserStorageSqlDriver(storage)), beforeCommit = {
+            beforeCommit.complete(Unit)
+            kotlinx.coroutines.awaitCancellation()
+        })
+        val waiting = LocalLibraryStore(AppDatabase(BrowserStorageSqlDriver(storage)))
+        val first = async { held.createPlaylist("Cancelled during RMW") }
+        beforeCommit.await()
+        val second = async(start = CoroutineStart.UNDISPATCHED) { waiting.createPlaylist("Cancelled while queued") }
+        second.cancel()
+        first.cancel()
+        second.join()
+        first.join()
+        val third = LocalLibraryStore(AppDatabase(BrowserStorageSqlDriver(storage)))
+        third.createPlaylist("Survives").getOrThrow()
+        assertEquals(listOf("Survives"), third.snapshot().userPlaylists.map { it.name })
+    }
+
+    @Test
+    fun transientReadFailureWithWritableStorageCannotOverwriteAnotherTabsNewRow() = runTest {
+        val storage = LimitedStorage()
+        val other = LocalLibraryStore(AppDatabase(BrowserStorageSqlDriver(storage)))
+        val tab = LocalLibraryStore(AppDatabase(BrowserStorageSqlDriver(storage)))
+        tab.createPlaylist("Old snapshot").getOrThrow()
+        other.createPlaylist("Newer edit").getOrThrow()
+        val original = storage.values.toMap()
+        storage.beforeRead = { key ->
+            if (key == BrowserStorageSqlDriver.LOCAL_LIBRARY_KEY) error("read unavailable")
+        }
+        assertTrue(tab.createPlaylist("Must not write").isFailure)
+        assertTrue(tab.readFailed.value)
+        assertEquals(original, storage.values)
+        storage.beforeRead = {}
+        tab.reload().getOrThrow()
+        assertEquals(listOf("Old snapshot", "Newer edit"), tab.snapshot().userPlaylists.map { it.name })
     }
 }
+
+private suspend fun nextBrowserLockTurn(): Unit = kotlin.coroutines.suspendCoroutine { continuation ->
+    requestBrowserTestLock { continuation.resumeWith(Result.success(Unit)) }
+}
+
+private fun requestBrowserTestLock(done: () -> Unit): Unit = js(
+    "globalThis.navigator.locks.request('redefinencm.test.library.probe', () => done())",
+)

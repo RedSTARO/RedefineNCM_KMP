@@ -1,5 +1,6 @@
 package com.leejlredstar.redefinencm.kmp.viewmodel
 
+import com.leejlredstar.redefinencm.kmp.data.ncmCredentialKey
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -10,24 +11,24 @@ class AccountIdentityTest {
     @Test
     fun cookieFingerprintIsStableAndCredentialSpecific() {
         val cookie = "MUSIC_U=session-a; __csrf=token-a"
-        assertEquals(accountCookieFingerprint(cookie), accountCookieFingerprint(cookie))
+        assertEquals(ncmCredentialKey(cookie), ncmCredentialKey(cookie))
         assertNotEquals(
-            accountCookieFingerprint(cookie),
-            accountCookieFingerprint("MUSIC_U=session-b; __csrf=token-a"),
+            ncmCredentialKey(cookie),
+            ncmCredentialKey("MUSIC_U=session-b; __csrf=token-a"),
         )
     }
 
     @Test
-    fun emptyCookieHasDeterministicFingerprintButIsNotAnAccountBinding() {
-        assertEquals(-3750763034362895579L, accountCookieFingerprint(""))
-        assertFalse(isCachedAccountIdentityValid("", 42L, accountCookieFingerprint("")))
+    fun emptyCookieHasNoUsableMarker() {
+        assertEquals("", ncmCredentialKey(""))
+        assertFalse(isCachedAccountIdentityValid("", 42L, ncmCredentialKey("")))
     }
 
     @Test
     fun cachedUidIsAcceptedOnlyForTheCookieItWasBoundTo() {
         val oldCookie = "MUSIC_U=old"
         val newCookie = "MUSIC_U=new"
-        val oldFingerprint = accountCookieFingerprint(oldCookie)
+        val oldFingerprint = ncmCredentialKey(oldCookie)
 
         assertTrue(isCachedAccountIdentityValid(oldCookie, 42L, oldFingerprint))
         assertFalse(isCachedAccountIdentityValid(newCookie, 42L, oldFingerprint))

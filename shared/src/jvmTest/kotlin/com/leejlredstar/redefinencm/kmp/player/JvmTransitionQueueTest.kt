@@ -126,13 +126,16 @@ class JvmTransitionQueueTest {
             JvmMediaPlayer::class.java.getDeclaredField("mixer").apply { isAccessible = true }.set(player, mixer)
             val generation = JvmMediaPlayer::class.java.getDeclaredField("playbackGeneration")
                 .apply { isAccessible = true }.getLong(player)
-            val publish = JvmMediaPlayer::class.java.getDeclaredMethod("onClockReading", ClockReading::class.java, Long::class.javaPrimitiveType)
-                .apply { isAccessible = true }
+            val publish = JvmMediaPlayer::class.java.getDeclaredMethod(
+                "onClockReading", ClockReading::class.java, Long::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
+            ).apply { isAccessible = true }
             val prepare = JvmMediaPlayer::class.java.getDeclaredMethod(
                 "prepareIncoming", Long::class.javaPrimitiveType, DeckMixer::class.java, TransitionPlan::class.java,
             ).apply { isAccessible = true }
-            publish.invoke(player, ClockReading(ids[0], 99_999L), generation - 1)
+            publish.invoke(player, ClockReading(ids[0], 99_999L), generation - 1, false)
             assertEquals(0L, player.position.value, "A previous playback session cannot overwrite position")
+            publish.invoke(player, ClockReading(ids[0], 99_999L), generation, true)
+            assertEquals(0L, player.position.value, "An ordinary poll cannot publish after pause")
             fun plan(index: Int) = TransitionPlan(
                 ids[index], ids[index + 1], TransitionKind.CROSSFADE,
                 6_000L, 6_000L, 0L, 4_000L, 1.0, 2_000L,
@@ -146,7 +149,7 @@ class JvmTransitionQueueTest {
                 val frames = mixer.render(block, block.size)
                 if (frames == 0) break
                 outputFrames += frames
-                publish.invoke(player, clock.at(outputFrames)!!, generation)
+                publish.invoke(player, clock.at(outputFrames)!!, generation, false)
                 if (selected != player.currentIndex.value) {
                     selected = player.currentIndex.value
                     if (selected < ids.lastIndex) player.armTransition(plan(selected)) else player.disarmTransition()

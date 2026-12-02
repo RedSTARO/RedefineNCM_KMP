@@ -17,6 +17,7 @@ import com.leejlredstar.redefinencm.kmp.recognition.MicrophoneRecorder
 import com.leejlredstar.redefinencm.kmp.recognition.MicrophoneUnavailableException
 import com.leejlredstar.redefinencm.kmp.recognition.prepareRecognitionSamples
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -25,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -111,8 +113,8 @@ class SongRecognitionViewModel internal constructor(
     private val recorder: MicrophoneRecorder,
     private val player: PlatformPlayer,
     private val matchAudio: suspend (durationSeconds: Int, fingerprint: String) -> AudioMatch?,
-    private val prepareSamples: (CapturedPcm, durationMillis: Long) -> FloatArray,
-    private val generateFingerprint: (FloatArray) -> String,
+    private val prepareSamples: suspend (CapturedPcm, durationMillis: Long) -> FloatArray,
+    private val generateFingerprint: suspend (FloatArray) -> String,
     private val processingDispatcher: CoroutineDispatcher,
     private val scope: CoroutineScope,
 ) {
@@ -124,8 +126,14 @@ class SongRecognitionViewModel internal constructor(
         recorder = recorder,
         player = player,
         matchAudio = repository::audioMatch,
-        prepareSamples = ::prepareRecognitionSamples,
-        generateFingerprint = AudioFingerprint::generate,
+        prepareSamples = { pcm, duration ->
+            val context = currentCoroutineContext()
+            prepareRecognitionSamples(pcm, duration) { context.ensureActive() }
+        },
+        generateFingerprint = { samples ->
+            val context = currentCoroutineContext()
+            AudioFingerprint.generate(samples) { context.ensureActive() }
+        },
         processingDispatcher = Dispatchers.Default,
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main),
     )
@@ -135,6 +143,7 @@ class SongRecognitionViewModel internal constructor(
 
     private val recognitionGeneration = MutableStateFlow(0L)
     private var recognitionJob: Job? = null
+    private var captureFinished: CompletableDeferred<Unit>? = null
     private var closed = false
     private var microphoneWindowActive = true
     private var permissionGrantedWhileInactive = false
@@ -184,14 +193,14 @@ class SongRecognitionViewModel internal constructor(
             message = strings.recognitionMicrophoneWindowLost,
             canRetry = true,
         )
-        resumePausedPlayback()
+        resumeAfterRecorderStops()
     }
 
     fun cancelRecognition() {
         if (closed) return
         invalidateActiveRecognition()
         _uiState.value = SongRecognitionUiState.Idle
-        resumePausedPlayback()
+        resumeAfterRecorderStops()
     }
 
     fun play(match: RecognizedSongMatch) {
@@ -211,8 +220,22 @@ class SongRecognitionViewModel internal constructor(
         if (closed) return
         closed = true
         invalidateActiveRecognition()
-        resumePausedPlayback()
-        scope.cancel()
+        resumeAfterRecorderStops(closeScope = true)
+    }
+
+    private fun resumeAfterRecorderStops(closeScope: Boolean = false) {
+        val cleanup = captureFinished
+        val generation = recognitionGeneration.value
+        if (cleanup == null) {
+            resumePausedPlayback()
+            if (closeScope) scope.cancel()
+        } else {
+            scope.launch {
+                cleanup.join()
+                if (generation == recognitionGeneration.value) resumePausedPlayback()
+                if (closeScope) scope.cancel()
+            }
+        }
     }
 
     private fun resumePausedPlayback() {
@@ -242,6 +265,7 @@ class SongRecognitionViewModel internal constructor(
                 // Three seconds is one fingerprint. A miss usually means the sample caught a quiet
                 // or noisy moment, so it listens again on its own a couple of times before
                 // reporting no match.
+                captureFinished?.join()
                 var attempt = 1
                 var outcome: AudioMatchOutcome
                 while (true) {
@@ -253,25 +277,32 @@ class SongRecognitionViewModel internal constructor(
                     }
                     _uiState.value = SongRecognitionUiState.Listening(0L, 0f, attempt)
                     val currentAttempt = attempt
-                    val captured = recorder.capture(
-                        durationMillis = AudioFingerprint.DURATION_MILLIS,
-                        onProgress = { elapsedMillis, level ->
-                            // Android reports progress from its IO thread. Do not let an in-flight
-                            // tick replace the interrupted state already published on the UI thread.
-                            _uiState.update { current ->
-                                if (recognitionGeneration.value == generation &&
-                                    current is SongRecognitionUiState.Listening && current.attempt == currentAttempt
-                                ) {
-                                    current.copy(
-                                        elapsedMillis = elapsedMillis.coerceIn(0L, AudioFingerprint.DURATION_MILLIS),
-                                        level = level.coerceIn(0f, 1f),
-                                    )
-                                } else {
-                                    current
+                    val cleanup = CompletableDeferred<Unit>()
+                    captureFinished = cleanup
+                    val captured = try {
+                        recorder.capture(
+                            durationMillis = AudioFingerprint.DURATION_MILLIS,
+                            onProgress = { elapsedMillis, level ->
+                                // Android reports progress from its IO thread. Do not let an in-flight
+                                // tick replace the interrupted state already published on the UI thread.
+                                _uiState.update { current ->
+                                    if (recognitionGeneration.value == generation &&
+                                        current is SongRecognitionUiState.Listening && current.attempt == currentAttempt
+                                    ) {
+                                        current.copy(
+                                            elapsedMillis = elapsedMillis.coerceIn(0L, AudioFingerprint.DURATION_MILLIS),
+                                            level = level.coerceIn(0f, 1f),
+                                        )
+                                    } else {
+                                        current
+                                    }
                                 }
-                            }
-                        },
-                    )
+                            },
+                        )
+                    } finally {
+                        captureFinished = null
+                        cleanup.complete(Unit)
+                    }
                     if (recognitionGeneration.value != generation) return@launch
                     _uiState.value = SongRecognitionUiState.Recognizing
 

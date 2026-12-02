@@ -70,12 +70,13 @@ abstract class BasePlatformPlayer(
     /**
      * Fans one timeline snapshot out to the five queue-derived flows.
      *
-     * [_duration] is left untouched: ExoPlayer reports a decoder duration that queue metadata
-     * must not overwrite. Backends whose duration only ever comes from the queue call
-     * [publishDurationFromMedia] alongside this.
+     * Resets duration when selecting a different media object. Queue edits that retain the same
+     * media keep its decoded duration; platforms may publish a new decoder duration afterward.
      */
     protected fun publishQueueSnapshot(snapshot: PlayerQueueSnapshot) {
         if (snapshot.items.isEmpty()) PlaybackSource.set(null)
+        // Decoder metadata is scoped to the previous selection, not to the queue.
+        if (_currentMedia.value !== snapshot.currentMedia) publishDurationFromMedia(snapshot.currentMedia)
         _queueSnapshot.value = snapshot
         _queue.value = snapshot.items
         _currentIndex.value = snapshot.currentIndex

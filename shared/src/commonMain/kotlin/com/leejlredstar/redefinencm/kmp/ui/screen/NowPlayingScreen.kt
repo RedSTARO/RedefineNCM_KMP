@@ -100,7 +100,6 @@ import com.leejlredstar.redefinencm.kmp.data.provider.toProviderItemIdOrNull
 import com.leejlredstar.redefinencm.kmp.ui.component.ProviderBadge
 import com.leejlredstar.redefinencm.kmp.AppNavigationRequests
 import androidx.compose.ui.draw.clip
-import androidx.compose.runtime.produceState
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.ui.graphics.lerp
@@ -173,6 +172,7 @@ fun NowPlayingScreen(
     /** Each colour read from the current track's cover, for the caller that themes the app from it. */
     onAccentColor: (Color) -> Unit = {},
     initialAccent: Color? = null,
+    isActive: Boolean = true,
     viewModel: NowPlayingViewModel = koinInject(),
     player: PlatformPlayer = koinInject(),
 ) {
@@ -508,12 +508,15 @@ fun NowPlayingScreen(
         }
     }
 
-    TransportSheets(
-        state = sheets,
-        nowPlaying = nowPlaying,
-        accentPalette = palette,
-        viewModel = viewModel,
-    )
+    LaunchedEffect(isActive) { if (!isActive) sheets.dismiss() }
+    if (isActive) {
+        TransportSheets(
+            state = sheets,
+            nowPlaying = nowPlaying,
+            accentPalette = palette,
+            viewModel = viewModel,
+        )
+    }
 
     val dynamicCoverUrl = dynamicCoverUiState.urlFor(media?.id)
         .takeUnless { localArtworkActive || reducedMotion }
@@ -1030,8 +1033,14 @@ private fun NowPlayingCredits(
         ?.takeIf { ProviderCapability.CREDITS in providers.capabilitiesOf(it) }
         ?.toProviderItemIdOrNull()
         ?.neteaseIdOrNull
-    val credits by produceState<SongDetailSongs?>(null, songId, expanded) {
-        if (expanded && songId != null && value?.id != songId) value = repository.getSongCredits(songId)
+    var attempt by remember(songId) { mutableStateOf(0) }
+    var credits by remember(songId) { mutableStateOf<NowPlayingCreditsState>(NowPlayingCreditsState.Loading) }
+    LaunchedEffect(songId, expanded, attempt) {
+        if (!expanded || songId == null || credits is NowPlayingCreditsState.Content ||
+            credits == NowPlayingCreditsState.Empty
+        ) return@LaunchedEffect
+        credits = NowPlayingCreditsState.Loading
+        credits = fetchNowPlayingCredits(songId, repository::getSongCredits)
     }
     Box {
         Text(
@@ -1046,32 +1055,62 @@ private fun NowPlayingCredits(
                 .then(if (reducedMotion) Modifier else Modifier.basicMarquee()),
         )
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            val song = credits?.takeIf { it.id == songId }
-            if (song == null) {
-                DropdownMenuItem(text = { Text(strings.lookingUp) }, onClick = {}, enabled = false)
-            } else {
-                song.ar.filter { it.id != 0L }.forEach { artist ->
-                    DropdownMenuItem(
-                        text = { Text(strings.artistWithName(artist.name)) },
-                        leadingIcon = { Icon(AppIcons.Person, contentDescription = null) },
-                        onClick = {
-                            expanded = false
-                            AppNavigationRequests.openArtist(artist.id)
-                        },
-                    )
+            when (val state = credits) {
+                NowPlayingCreditsState.Loading ->
+                    DropdownMenuItem(text = { Text(strings.lookingUp) }, onClick = {}, enabled = false)
+                NowPlayingCreditsState.Error -> {
+                    DropdownMenuItem(text = { Text(strings.artistCreditsLoadFailed) }, onClick = {}, enabled = false)
+                    DropdownMenuItem(text = { Text(strings.retry) }, onClick = {
+                        credits = NowPlayingCreditsState.Loading
+                        attempt += 1
+                    })
                 }
-                if (song.al.id != 0L) {
-                    DropdownMenuItem(
-                        text = { Text(strings.albumWithName(song.al.name)) },
-                        leadingIcon = { Icon(AppIcons.Album, contentDescription = null) },
-                        onClick = {
-                            expanded = false
-                            AppNavigationRequests.openAlbum(song.al.id)
-                        },
-                    )
+                NowPlayingCreditsState.Empty ->
+                    DropdownMenuItem(text = { Text(strings.artistCreditsEmpty) }, onClick = {}, enabled = false)
+                is NowPlayingCreditsState.Content -> {
+                    val song = state.song
+                    song.ar.filter { it.id > 0L }.forEach { artist ->
+                        DropdownMenuItem(
+                            text = { Text(strings.artistWithName(artist.name)) },
+                            leadingIcon = { Icon(AppIcons.Person, contentDescription = null) },
+                            onClick = {
+                                expanded = false
+                                AppNavigationRequests.openArtist(artist.id)
+                            },
+                        )
+                    }
+                    if (song.al.id > 0L) {
+                        DropdownMenuItem(
+                            text = { Text(strings.albumWithName(song.al.name)) },
+                            leadingIcon = { Icon(AppIcons.Album, contentDescription = null) },
+                            onClick = {
+                                expanded = false
+                                AppNavigationRequests.openAlbum(song.al.id)
+                            },
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+internal sealed interface NowPlayingCreditsState {
+    data object Loading : NowPlayingCreditsState
+    data object Error : NowPlayingCreditsState
+    data object Empty : NowPlayingCreditsState
+    data class Content(val song: SongDetailSongs) : NowPlayingCreditsState
+}
+
+internal suspend fun fetchNowPlayingCredits(
+    songId: Long,
+    fetch: suspend (Long) -> SongDetailSongs?,
+): NowPlayingCreditsState {
+    val song = fetch(songId)?.takeIf { it.id == songId } ?: return NowPlayingCreditsState.Error
+    return if (song.al.id > 0L || song.ar.any { it.id > 0L }) {
+        NowPlayingCreditsState.Content(song)
+    } else {
+        NowPlayingCreditsState.Empty
     }
 }
 

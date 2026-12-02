@@ -41,6 +41,8 @@ import com.leejlredstar.redefinencm.kmp.ui.component.UtilityFeedback
 import com.leejlredstar.redefinencm.kmp.ui.component.inMemoryViewModel
 import com.leejlredstar.redefinencm.kmp.ui.component.rememberEditorFocus
 import com.leejlredstar.redefinencm.kmp.ui.icon.AppIcons
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
@@ -73,6 +75,8 @@ class CredentialTextLoginPresenter : LoginMethodPresenter {
         val focusManager = LocalFocusManager.current
 
         fun saveCredential() {
+            if (!isActive) return
+            val attempt = host.attempts.begin { draft.notice = null }
             draft.notice = null
             val fieldText = draft.field.text.toString()
             val candidate = if (fieldText == draft.lastStored) host.storedCredential.value else fieldText
@@ -81,12 +85,16 @@ class CredentialTextLoginPresenter : LoginMethodPresenter {
                     reveal = false
                     focusManager.clearFocus()
                     host.scope.launch {
-                        host.persist(credential)
-                            .onSuccess {
-                                draft.notice = (if (credential.isEmpty()) strings.credentialCleared else strings.credentialSavedInUse(textMethod.fieldLabel)) to false
-                                if (credential.isNotEmpty()) host.onSignedIn()
+                        val guard = host.captureCommitGuard() ?: return@launch
+                        host.persist(credential) { attempt.isCurrent && guard() }
+                            .also { currentCoroutineContext().ensureActive() }
+                            .onSuccess { committed ->
+                                if (committed && attempt.isCurrent) {
+                                    draft.notice = (if (credential.isEmpty()) strings.credentialCleared else strings.credentialSavedInUse(textMethod.fieldLabel)) to false
+                                    if (credential.isNotEmpty()) host.onSignedIn(attempt)
+                                }
                             }
-                            .onFailure { draft.notice = strings.credentialSaveFailed to true }
+                            .onFailure { if (attempt.isCurrent) draft.notice = strings.credentialSaveFailed to true }
                     }
                 }
                 .onFailure { failure ->

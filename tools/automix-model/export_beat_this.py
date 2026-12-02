@@ -22,6 +22,8 @@ import argparse
 import sys
 
 import torch
+
+from model_parity import compare_logits
 from torch import nn
 
 
@@ -202,13 +204,9 @@ def load(beat_this_dir, checkpoint, frames):
     with torch.inference_mode():
         ref = original(probe)
         out = exported(probe)
-    diff = max(
-        (ref["beat"] - out[..., 0]).abs().max().item(),
-        (ref["downbeat"] - out[..., 1]).abs().max().item(),
-    )
-    print(f"export parity: max |diff| = {diff:.2e}")
-    if diff > 1e-4:
-        raise SystemExit("export does not match the original model")
+    ref_logits = torch.stack((ref["beat"], ref["downbeat"]), dim=-1)
+    compare_logits("export parity", ref_logits.numpy(), out.numpy(), shape=(1, frames, 2),
+                   max_abs=1e-4, sign_margin=1e-4)
     return exported, probe
 
 

@@ -258,21 +258,18 @@ class WindowsMediaControls(
         fun close() {
             if (closed) return
             closed = true
-            try {
-                runCatching { clear() }
-                runCatching {
-                    if (buttonToken != 0L) {
-                        comInvokeInt(controls, VTABLE_SMTC_REMOVE_BUTTON_PRESSED, buttonToken)
-                    }
-                }
-                buttonHandler.releaseReference()
-                controls2?.let { runCatching { release(it) } }
-                runCatching { release(controls) }
-            } finally {
-                if (roInitialized) {
-                    Combase.INSTANCE.RoUninitialize()
-                }
-            }
+            closeSmtcRegistration(
+                token = buttonToken,
+                remove = { token ->
+                    checkHr(comInvokeInt(controls, VTABLE_SMTC_REMOVE_BUTTON_PRESSED, token), "Remove ButtonPressed")
+                },
+                disable = { clear(); enableControls(false) },
+                releaseHandler = buttonHandler::releaseReference,
+                releaseControls = {
+                    try { controls2?.let { release(it) } } finally { release(controls) }
+                },
+                uninitialize = { if (roInitialized) Combase.INSTANCE.RoUninitialize() },
+            )
         }
 
         private fun enableControls(enabled: Boolean) {
@@ -327,6 +324,7 @@ class WindowsMediaControls(
                 var controls: Pointer? = null
                 var controls2: Pointer? = null
                 var handler: ButtonPressedHandler? = null
+                var registeredSession: WindowsSmtcSession? = null
                 try {
                     factory = getActivationFactory(
                         RUNTIME_CLASS_SYSTEM_MEDIA_TRANSPORT_CONTROLS,
@@ -366,21 +364,28 @@ class WindowsMediaControls(
                         buttonToken = tokenRef.value,
                         roInitialized = roInitialized,
                     )
+                    registeredSession = session
+                    val acquiredFactory = factory
+                    factory = null
+                    release(acquiredFactory)
                     session.enableControls(true)
-                    controls = null
-                    controls2 = null
-                    handler = null
                     return session
                 } catch (error: Throwable) {
-                    handler?.releaseReference()
-                    controls2?.let { release(it) }
-                    controls?.let { release(it) }
-                    if (roInitialized) {
-                        Combase.INSTANCE.RoUninitialize()
+                    fun cleanup(block: () -> Unit) {
+                        runCatching(block).exceptionOrNull()?.let(error::addSuppressed)
+                    }
+                    factory?.let { cleanup { release(it) } }
+                    if (registeredSession != null) {
+                        // add_ButtonPressed already succeeded; remove it before dropping the
+                        // native callback even when setting just one of the control flags failed.
+                        cleanup { registeredSession.close() }
+                    } else {
+                        handler?.let { cleanup(it::releaseReference) }
+                        controls2?.let { cleanup { release(it) } }
+                        controls?.let { cleanup { release(it) } }
+                        if (roInitialized) cleanup { Combase.INSTANCE.RoUninitialize() }
                     }
                     throw error
-                } finally {
-                    factory?.let { release(it) }
                 }
             }
         }

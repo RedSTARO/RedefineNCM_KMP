@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.concurrent.Volatile
+import kotlinx.coroutines.withContext
 
 /**
  * The state machine every QR login shares: issue a code, show it, poll until a terminal answer,
@@ -53,20 +53,17 @@ class QrLoginFlow(
 
     private var job: Job? = null
 
-    // Each run gets a generation; a run that has been replaced must not write its ending (an
-    // error, or "not loading") over the run that replaced it. Cancellation alone does not
-    // guarantee that: the old job's catch and finally blocks run after the new job has started.
-    @Volatile
-    private var generation = 0
+    private var attempt: LoginAttempt? = null
 
-    /** Issues a code and polls it to a terminal answer, replacing any run in progress. */
+    /** Issues a code and polls it to a terminal answer, replacing any login attempt. */
     fun start() {
-        job?.cancel()
-        val myGeneration = ++generation
-        // 网络必须离开 Main：桌面端 Main=Swing EDT，在 EDT 上跑 Ktor 连接协程会被 UI 渲染
-        // 饿死导致零星 ConnectTimeout（与歌词拉取同源问题）。状态写回用 StateFlow，线程安全。
-        job = host.scope.launch(networkDispatcher) {
+        val token = host.attempts.begin { reset() }
+        attempt = token
+        job = host.scope.launch {
             try {
+                if (!token.isCurrent) return@launch
+                val guard = host.captureCommitGuard() ?: return@launch
+                if (!token.isCurrent || !guard()) return@launch
                 _loading.value = true
                 _error.value = ""
                 _expired.value = false
@@ -74,21 +71,24 @@ class QrLoginFlow(
                 _status.value = strings.qrGenerating
                 _imagePng.value = null
 
-                val session = method.start()
+                val session = withContext(networkDispatcher + LoginRequestGuard { token.isCurrent && guard() }) { method.start() }
                 currentCoroutineContext().ensureActive()
+                if (!token.isCurrent || !guard()) return@launch
                 _imagePng.value = session.imagePng
                 _status.value = method.scanHint
                 _loading.value = false
 
                 // Poll until a terminal answer, bounded by the code's lifetime. Keeping issue and
                 // polling in one structured job guarantees that cancel stops both.
-                val finished = withTimeoutOrNull(method.lifetimeMillis) {
+                val result = withTimeoutOrNull(method.lifetimeMillis) {
                     // Unanswered polls in a row, for this code only; any answer ends the run.
                     var unanswered = 0
                     while (isActive) {
                         delay(method.pollIntervalMillis)
-                        val poll = method.poll(session)
+                        if (!token.isCurrent || !guard()) return@withTimeoutOrNull QrLoginPoll.Expired
+                        val poll = withContext(networkDispatcher + LoginRequestGuard { token.isCurrent && guard() }) { method.poll(session) }
                         currentCoroutineContext().ensureActive()
+                        if (!token.isCurrent || !guard()) return@withTimeoutOrNull QrLoginPoll.Expired
                         unanswered = if (poll == QrLoginPoll.Unanswered) unanswered + 1 else 0
                         when (poll) {
                             QrLoginPoll.Unanswered -> {
@@ -97,74 +97,86 @@ class QrLoginFlow(
                                     _status.value = message
                                     _error.value = message
                                     _imagePng.value = null
-                                    return@withTimeoutOrNull true
+                                    return@withTimeoutOrNull poll
                                 }
                                 _status.value = strings.waitingForServer
                             }
                             is QrLoginPoll.Waiting -> _status.value = poll.message ?: method.scanHint
                             QrLoginPoll.Scanned -> _status.value = strings.confirmLoginOnPhone
-                            is QrLoginPoll.Confirmed -> {
-                                host.persist(poll.credential)
-                                    .also { currentCoroutineContext().ensureActive() }
-                                    .onSuccess {
-                                        _status.value = strings.signInSucceeded
-                                        _success.value = true
-                                        host.onSignedIn()
-                                    }
-                                    .onFailure {
-                                        _status.value = strings.loginStateSaveFailed
-                                        _error.value = strings.credentialSaveFailed
-                                        _imagePng.value = null
-                                    }
-                                return@withTimeoutOrNull true
-                            }
+                            is QrLoginPoll.Confirmed -> return@withTimeoutOrNull poll
                             QrLoginPoll.Expired -> {
                                 expire()
-                                return@withTimeoutOrNull true
+                                return@withTimeoutOrNull poll
                             }
                             QrLoginPoll.Refused -> {
                                 _expired.value = true
                                 _imagePng.value = null
                                 _status.value = strings.loginCanceledOnPhone
-                                return@withTimeoutOrNull true
+                                return@withTimeoutOrNull poll
                             }
                             is QrLoginPoll.Failed -> {
                                 _status.value = poll.message
                                 _error.value = poll.message
                                 _imagePng.value = null
-                                return@withTimeoutOrNull true
+                                return@withTimeoutOrNull poll
                             }
                         }
                     }
-                    false
+                    QrLoginPoll.Expired
                 }
-                if (finished == null && currentCoroutineContext().isActive) expire()
+                if (!token.isCurrent) return@launch
+                if (result == null || result == QrLoginPoll.Expired) expire()
+                if (result is QrLoginPoll.Confirmed) {
+                    // The network code's deadline cannot cancel an admitted durable write.
+                    _imagePng.value = null
+                    _loading.value = true
+                    host.persist(result.credential) { token.isCurrent && guard() }
+                        .also { currentCoroutineContext().ensureActive() }
+                        .onSuccess { committed ->
+                            if (committed && token.isCurrent) {
+                                _status.value = strings.signInSucceeded
+                                _success.value = true
+                                host.onSignedIn(token)
+                            }
+                        }
+                        .onFailure {
+                            if (token.isCurrent) {
+                                _status.value = strings.loginStateSaveFailed
+                                _error.value = strings.credentialSaveFailed
+                            }
+                        }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: LoginMethodException) {
-                if (myGeneration == generation) {
+                if (token.isCurrent) {
                     _status.value = strings.qrGenerateFailed
                     _error.value = e.message ?: strings.unknownError
                     _imagePng.value = null
                 }
             } catch (e: Exception) {
-                if (myGeneration == generation) {
+                if (token.isCurrent) {
                     _status.value = strings.networkError
                     // HTTP exceptions may quote the complete Cookie header or QR request URL.
                     _error.value = strings.networkError
                     _imagePng.value = null
                 }
             } finally {
-                if (myGeneration == generation) _loading.value = false
+                if (token.isCurrent) _loading.value = false
             }
         }
     }
 
     /** Stops the run in progress and clears the screen state back to idle. */
     fun cancel() {
+        attempt?.cancel()
+        reset()
+    }
+
+    private fun reset() {
+        attempt = null
         job?.cancel()
         job = null
-        generation += 1
         _imagePng.value = null
         _status.value = IdleStatus
         _expired.value = false

@@ -10,6 +10,16 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.attribute.AclEntry
+import java.nio.file.attribute.AclEntryPermission
+import java.nio.file.attribute.AclEntryType
+import java.nio.file.attribute.AclFileAttributeView
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.UUID
 import kotlin.concurrent.thread
 
@@ -36,8 +46,10 @@ internal class DesktopSingleInstance private constructor(
     private val server: ServerSocket?,
     private val portFile: File,
 ) : AutoCloseable {
+    private val closed = AtomicBoolean()
 
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
         runCatching { server?.close() }
         if (lock != null) runCatching { portFile.delete() }
         runCatching { lock?.release() }
@@ -103,7 +115,12 @@ internal class DesktopSingleInstance private constructor(
         private fun listen(portFile: File, onActivate: () -> Boolean): ServerSocket {
             val server = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
             val token = UUID.randomUUID().toString()
-            writeOwnerOnly(portFile, "${server.localPort} $token")
+            try {
+                writeOwnerOnly(portFile, "${server.localPort} $token")
+            } catch (failure: Exception) {
+                runCatching { server.close() }
+                throw failure
+            }
             thread(name = "single-instance", isDaemon = true) {
                 while (!server.isClosed) {
                     val socket = try {
@@ -129,15 +146,35 @@ internal class DesktopSingleInstance private constructor(
             return server
         }
 
-        /** Only this user reads the token, where the file system can say so. */
+        /** Never write the token until POSIX permissions or the Windows DACL are restricted. */
         private fun writeOwnerOnly(file: File, content: String) {
-            file.delete()
-            file.createNewFile()
-            file.setReadable(false, false)
-            file.setReadable(true, true)
-            file.setWritable(false, false)
-            file.setWritable(true, true)
-            file.writeText(content)
+            val parent = file.toPath().parent
+            val views = parent.fileSystem.supportedFileAttributeViews()
+            val temporary = if ("posix" in views) {
+                val ownerOnly = PosixFilePermissions.fromString("rw-------")
+                Files.createTempFile(parent, ".instance-", ".port", PosixFilePermissions.asFileAttribute(ownerOnly))
+            } else {
+                Files.createTempFile(parent, ".instance-", ".port")
+            }
+            try {
+                if ("posix" !in views) {
+                    val view = Files.getFileAttributeView(temporary, AclFileAttributeView::class.java, NOFOLLOW_LINKS)
+                        ?: error("Cannot restrict the single-instance token on this filesystem")
+                    val entry = AclEntry.newBuilder()
+                        .setType(AclEntryType.ALLOW)
+                        .setPrincipal(view.owner)
+                        .setPermissions(AclEntryPermission.entries.toSet())
+                        .build()
+                    view.acl = listOf(entry)
+                    check(view.acl.all { it.principal() == view.owner || it.type() != AclEntryType.ALLOW }) {
+                        "The single-instance token would inherit broader access"
+                    }
+                }
+                Files.writeString(temporary, content)
+                Files.move(temporary, file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(temporary)
+            }
         }
 
         /**
@@ -145,8 +182,7 @@ internal class DesktopSingleInstance private constructor(
          * connection that never ends its line, or sends it a byte at a time, gets null and is
          * closed: the listener serves one connection at a time and must stay free for the next.
          */
-        private fun readRequest(client: Socket): String? {
-            val deadline = System.nanoTime() + ANSWER_TIMEOUT_MS * 1_000_000L
+        private fun readRequest(client: Socket, deadline: Long = deadlineAfter(ANSWER_TIMEOUT_MS)): String? {
             val input = client.getInputStream()
             val line = ByteArrayOutputStream()
             while (line.size() <= MAX_REQUEST_BYTES) {
@@ -165,30 +201,45 @@ internal class DesktopSingleInstance private constructor(
          * seconds. An answer, either way, is final.
          */
         private fun askRunningInstanceToShow(portFile: File): Boolean {
-            repeat(20) {
-                val parts = runCatching { portFile.readText().trim().split(' ') }.getOrNull()
-                val port = parts?.getOrNull(0)?.toIntOrNull()
-                val token = parts?.getOrNull(1)
-                when (if (port != null && token != null) requestShow(port, token) else null) {
+            val deadline = deadlineAfter(2_000)
+            while (remainingMillis(deadline) > 0) {
+                val parts = runCatching {
+                    val path = portFile.toPath()
+                    if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) return@runCatching null
+                    Files.newInputStream(path, NOFOLLOW_LINKS).use { input ->
+                        input.readNBytes(MAX_REQUEST_BYTES + 1).takeIf { it.size <= MAX_REQUEST_BYTES }
+                            ?.toString(Charsets.UTF_8)?.split(' ', limit = 3)
+                    }
+                }.getOrNull()
+                val port = parts?.getOrNull(0)?.toIntOrNull()?.takeIf { it in 1..65535 }
+                val token = parts?.getOrNull(1)?.takeIf { it.length == 36 && parts.size == 2 }
+                when (if (port != null && token != null) requestShow(port, token, deadline) else null) {
                     SHOW_ACKNOWLEDGED -> return true
                     SHOW_REFUSED -> return false
-                    else -> Thread.sleep(100)
+                    else -> remainingMillis(deadline).coerceAtMost(100).takeIf { it > 0 }?.let { Thread.sleep(it.toLong()) }
                 }
             }
             return false
         }
 
+        private fun deadlineAfter(millis: Int): Long = System.nanoTime() + millis * 1_000_000L
+
+        private fun remainingMillis(deadline: Long): Int =
+            ((deadline - System.nanoTime()) / 1_000_000L).toInt().coerceAtLeast(0)
+
         /** The running app's answer, or null when nothing answered. */
-        private fun requestShow(port: Int, token: String): String? = runCatching {
+        private fun requestShow(port: Int, token: String, deadline: Long): String? = runCatching {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 500)
-                socket.soTimeout = ANSWER_TIMEOUT_MS
+                val connectBudget = remainingMillis(deadline).coerceAtMost(500)
+                if (connectBudget == 0) return@runCatching null
+                socket.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), connectBudget)
                 socket.getOutputStream().apply {
                     write("$SHOW_REQUEST $token\n".toByteArray())
                     flush()
                 }
                 // A stale port file can point at some other program; its answer is bounded too.
-                readRequest(socket)?.takeIf { it == SHOW_ACKNOWLEDGED || it == SHOW_REFUSED }
+                val readDeadline = minOf(deadline, deadlineAfter(ANSWER_TIMEOUT_MS))
+                readRequest(socket, readDeadline)?.takeIf { it == SHOW_ACKNOWLEDGED || it == SHOW_REFUSED }
             }
         }.getOrNull()
     }

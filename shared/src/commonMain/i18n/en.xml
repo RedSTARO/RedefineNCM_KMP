@@ -359,6 +359,13 @@
     <string name="nowPlayingLyrics">Now playing lyrics</string>
     <string name="closeLyrics">Close lyrics</string>
     <string name="lyricsUntimedNote">This song's lyrics have no timestamps, so they can't scroll with playback</string>
+    <string name="lyricsA11yTitle">Lyrics</string>
+    <string name="lyricsA11yCurrent">Current lyric</string>
+    <string name="lyricsA11ySeek">Seek to this lyric</string>
+    <string name="lyricsA11yTranslation">Translation: {line}</string>
+    <string name="lyricsA11yPronunciation">Pronunciation: {line}</string>
+    <string name="lyricsA11yBackingVocal">Backing vocal: {line}</string>
+    <string name="lyricsA11yAnnouncement">Current lyric: {line}</string>
 
     <!-- ui/component/AddToLocalPlaylistDialog.kt -->
     <string name="addToLocalPlaylist">Add to local playlist</string>
@@ -729,6 +736,8 @@
     <string name="openLyrics">Open lyrics</string>
     <string name="pickSongToStart">Pick a song from any list to start</string>
     <string name="viewArtistAndAlbum">View artist and album</string>
+    <string name="artistCreditsLoadFailed">Couldn't load the artists and album</string>
+    <string name="artistCreditsEmpty">No artist or album details available</string>
     <string name="lookingUp">Looking up…</string>
     <string name="artistWithName">Artist: {artistName}</string>
     <string name="albumWithName">Album: {albumName}</string>
@@ -796,6 +805,7 @@
     <string name="settingsSaveFailed">Couldn't save settings: {error}</string>
     <string name="settingsLoadFailed">Couldn't load settings</string>
     <string name="settingsLoadFailedAtStartup">The app can't read its settings, so it can't start yet. Try again. If this keeps happening, check the device's free storage.</string>
+    <string name="playbackLoadFailedAtStartup">Playback couldn't start. Try again. If this keeps happening, check the device's free storage and restart the app.</string>
     <string name="settingsResetAfterDamage">The settings file was damaged, so settings were reset to their defaults. Sign in again to any account you used.</string>
     <string name="databaseSetAsideAfterDamage">The local database was damaged, so it was set aside as a backup and a new one is used. The play queue is empty. If something stops working, reopen the app.</string>
     <string name="localLibraryRestoredAfterDamage">Your local playlists were recovered from the damaged database.</string>
@@ -1215,6 +1225,8 @@
     <string name="fontLicense">Font license</string>
     <string name="settingsImporting">Importing…</string>
     <string name="settingsImportNotApplied">Couldn't fully import settings. Check the backup file and available storage.</string>
+    <string name="settingsImportSettingsMayBePartial">Import stopped while saving settings. Some settings may have changed. Local playlists were not imported.</string>
+    <string name="settingsImportedRefreshFailed">Settings were saved, but could not be refreshed. Reopen Settings to try again. Local playlists were not imported.</string>
     <string name="settingsImportedLibraryFailed">Settings imported, but local playlists couldn't be imported: {error}</string>
     <string name="localPlaylistsReadFailed">Couldn't read local playlists</string>
     <string name="localPlaylistsReadFailedHint">The stored data has been kept. Local playlists can't be changed until they can be read. Try again.</string>
@@ -1222,6 +1234,8 @@
     <string name="settingsExportFailed">Couldn't export a complete backup. Check the local playlists and storage, then try again.</string>
     <string name="settingsImportReadFailed">Couldn't read the selected file. Nothing was changed.</string>
     <string name="settingsFileReplaceConfirm">{fileName} already exists. Replace it?</string>
+    <string name="localPlaylistsWriteLockUnavailable">Local playlists cannot be changed here because this browser cannot lock them across tabs.</string>
+    <string name="localAccountWriteDisabled">The local account is off.</string>
     <string name="localPlaylistsInvalidData">The playlist data is invalid. No changes were saved.</string>
     <string name="browserDataReadFailed">Couldn't read local data: browser storage is unavailable or its data version is incompatible. Stored data hasn't been changed.</string>
 </resources>

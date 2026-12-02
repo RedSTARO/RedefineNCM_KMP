@@ -359,6 +359,13 @@
     <string name="nowPlayingLyrics">正在播放歌词</string>
     <string name="closeLyrics">收起歌词</string>
     <string name="lyricsUntimedNote">这首歌的歌词没有时间戳，不能随播放滚动</string>
+    <string name="lyricsA11yTitle">歌词</string>
+    <string name="lyricsA11yCurrent">当前歌词</string>
+    <string name="lyricsA11ySeek">跳转到这句歌词</string>
+    <string name="lyricsA11yTranslation">译文：{line}</string>
+    <string name="lyricsA11yPronunciation">读音：{line}</string>
+    <string name="lyricsA11yBackingVocal">和声：{line}</string>
+    <string name="lyricsA11yAnnouncement">当前歌词：{line}</string>
 
     <!-- ui/component/AddToLocalPlaylistDialog.kt -->
     <string name="addToLocalPlaylist">添加到本地歌单</string>
@@ -696,6 +703,8 @@
     <string name="openLyrics">打开歌词</string>
     <string name="pickSongToStart">从任意列表选一首歌开始</string>
     <string name="viewArtistAndAlbum">查看歌手与专辑</string>
+    <string name="artistCreditsLoadFailed">无法加载歌手和专辑</string>
+    <string name="artistCreditsEmpty">暂无歌手或专辑资料</string>
     <string name="lookingUp">正在查找…</string>
     <string name="artistWithName">歌手：{artistName}</string>
     <string name="albumWithName">专辑：{albumName}</string>
@@ -754,6 +763,7 @@
     <string name="settingsSaveFailed">设置保存失败：{error}</string>
     <string name="settingsLoadFailed">设置读取失败</string>
     <string name="settingsLoadFailedAtStartup">应用读取不了自己的设置，暂时无法启动。请重试；如果一直失败，请检查设备的剩余存储空间。</string>
+    <string name="playbackLoadFailedAtStartup">播放功能暂时无法启动。请重试；如果一直失败，请检查设备的剩余存储空间并重新启动应用。</string>
     <string name="settingsResetAfterDamage">设置文件已损坏，已恢复为默认设置。之前登录的账号需要重新登录。</string>
     <string name="databaseSetAsideAfterDamage">本地数据库已损坏，已另存为备份并换用新的数据库，播放队列已清空。如有功能异常，请重新打开应用。</string>
     <string name="localLibraryRestoredAfterDamage">本地歌单已从损坏的数据库中恢复。</string>
@@ -1143,6 +1153,8 @@
     <string name="fontLicense">字体许可</string>
     <string name="settingsImporting">正在导入…</string>
     <string name="settingsImportNotApplied">未能完整导入设置，请检查备份文件及存储状态</string>
+    <string name="settingsImportSettingsMayBePartial">保存设置时导入中止。部分设置可能已更改，本地歌单未导入。</string>
+    <string name="settingsImportedRefreshFailed">设置已保存，但无法刷新。请重新打开设置重试。本地歌单未导入。</string>
     <string name="settingsImportedLibraryFailed">设置已导入，但本地歌单导入失败：{error}</string>
     <string name="localPlaylistsReadFailed">无法读取本地歌单</string>
     <string name="localPlaylistsReadFailedHint">原数据已保留，当前无法修改本地歌单。请重试读取。</string>
@@ -1150,6 +1162,8 @@
     <string name="settingsExportFailed">无法导出完整备份，请检查本地歌单和存储状态后重试</string>
     <string name="settingsImportReadFailed">无法读取所选文件，设置未更改。</string>
     <string name="settingsFileReplaceConfirm">「{fileName}」已存在。要替换它吗？</string>
+    <string name="localPlaylistsWriteLockUnavailable">此浏览器无法在标签页之间锁定本地歌单，无法修改歌单。</string>
+    <string name="localAccountWriteDisabled">本地账号已关闭。</string>
     <string name="localPlaylistsInvalidData">歌单数据无效，未保存更改</string>
     <string name="browserDataReadFailed">无法读取本机数据：浏览器存储暂不可用或数据版本不兼容。原数据未更改。</string>
 </resources>

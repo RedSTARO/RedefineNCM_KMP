@@ -2,6 +2,7 @@ package com.leejlredstar.redefinencm.kmp.data.api.nativeapi
 
 import com.leejlredstar.redefinencm.kmp.data.api.ApiJson
 import com.leejlredstar.redefinencm.kmp.data.api.NcmCredentialCookieAttribute
+import com.leejlredstar.redefinencm.kmp.data.api.NcmAccountRequestGuard
 import io.ktor.client.engine.HttpClientEngineBase
 import io.ktor.client.engine.HttpClientEngineConfig
 import io.ktor.client.engine.callContext
@@ -41,6 +42,7 @@ internal class NativeNcmEngine(private val nativeDispatcher: NativeNcmDispatcher
             jsonBody = json,
             credential = data.attributes.getOrNull(NcmCredentialCookieAttribute)
                 ?: data.headers[HttpHeaders.Cookie],
+            isCurrent = data.attributes.getOrNull(NcmAccountRequestGuard) ?: { true },
         )
         return HttpResponseData(
             HttpStatusCode.fromValue(result.status),

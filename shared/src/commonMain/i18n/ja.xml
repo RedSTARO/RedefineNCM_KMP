@@ -359,6 +359,13 @@
     <string name="nowPlayingLyrics">再生中の歌詞</string>
     <string name="closeLyrics">歌詞を閉じる</string>
     <string name="lyricsUntimedNote">この曲の歌詞にはタイムスタンプがないため、再生に合わせてスクロールできません</string>
+    <string name="lyricsA11yTitle">歌詞</string>
+    <string name="lyricsA11yCurrent">再生中の歌詞</string>
+    <string name="lyricsA11ySeek">この歌詞の位置に移動</string>
+    <string name="lyricsA11yTranslation">訳：{line}</string>
+    <string name="lyricsA11yPronunciation">読み：{line}</string>
+    <string name="lyricsA11yBackingVocal">コーラス：{line}</string>
+    <string name="lyricsA11yAnnouncement">再生中の歌詞：{line}</string>
 
     <!-- ui/component/AddToLocalPlaylistDialog.kt -->
     <string name="addToLocalPlaylist">ローカルプレイリストに追加</string>
@@ -696,6 +703,8 @@
     <string name="openLyrics">歌詞を開く</string>
     <string name="pickSongToStart">いずれかのリストから曲を選んで始めましょう</string>
     <string name="viewArtistAndAlbum">アーティストとアルバムを表示</string>
+    <string name="artistCreditsLoadFailed">アーティストとアルバムを読み込めませんでした</string>
+    <string name="artistCreditsEmpty">アーティストやアルバムの情報がありません</string>
     <string name="lookingUp">検索中…</string>
     <string name="artistWithName">アーティスト：{artistName}</string>
     <string name="albumWithName">アルバム：{albumName}</string>
@@ -754,6 +763,7 @@
     <string name="settingsSaveFailed">設定を保存できませんでした：{error}</string>
     <string name="settingsLoadFailed">設定を読み込めませんでした</string>
     <string name="settingsLoadFailedAtStartup">アプリの設定を読み込めないため、起動できません。もう一度お試しください。繰り返し失敗する場合は、端末の空き容量を確認してください。</string>
+    <string name="playbackLoadFailedAtStartup">再生機能を起動できませんでした。もう一度お試しください。繰り返し失敗する場合は、端末の空き容量を確認してアプリを再起動してください。</string>
     <string name="settingsResetAfterDamage">設定ファイルが破損していたため、設定を初期状態に戻しました。使っていたアカウントにもう一度ログインしてください。</string>
     <string name="databaseSetAsideAfterDamage">ローカルデータベースが破損していたため、バックアップとして保存し、新しいデータベースに切り替えました。再生キューは空です。動作がおかしい場合は、アプリを開き直してください。</string>
     <string name="localLibraryRestoredAfterDamage">ローカルプレイリストを破損したデータベースから復元しました。</string>
@@ -1143,6 +1153,8 @@
     <string name="fontLicense">フォントのライセンス</string>
     <string name="settingsImporting">インポート中…</string>
     <string name="settingsImportNotApplied">設定を完全にインポートできませんでした。バックアップファイルと保存先の状態を確認してください。</string>
+    <string name="settingsImportSettingsMayBePartial">設定の保存中にインポートが停止しました。一部の設定が変更された可能性があります。ローカルプレイリストはインポートされていません。</string>
+    <string name="settingsImportedRefreshFailed">設定は保存されましたが、再読み込みできませんでした。設定を開き直してください。ローカルプレイリストはインポートされていません。</string>
     <string name="settingsImportedLibraryFailed">設定はインポートしましたが、ローカルのプレイリストをインポートできませんでした：{error}</string>
     <string name="localPlaylistsReadFailed">ローカルのプレイリストを読み込めませんでした</string>
     <string name="localPlaylistsReadFailedHint">保存済みのデータは保持されています。読み込めるまでローカルのプレイリストは変更できません。もう一度お試しください。</string>
@@ -1150,6 +1162,8 @@
     <string name="settingsExportFailed">完全なバックアップをエクスポートできませんでした。ローカルのプレイリストと保存先の状態を確認してから、もう一度お試しください。</string>
     <string name="settingsImportReadFailed">選択したファイルを読み込めませんでした。設定は変更されていません。</string>
     <string name="settingsFileReplaceConfirm">「{fileName}」は既に存在します。置き換えますか？</string>
+    <string name="localPlaylistsWriteLockUnavailable">このブラウザーではタブ間でローカルプレイリストをロックできないため、変更できません。</string>
+    <string name="localAccountWriteDisabled">ローカルアカウントは無効です。</string>
     <string name="localPlaylistsInvalidData">プレイリストのデータが無効なため、変更は保存されませんでした。</string>
     <string name="browserDataReadFailed">ブラウザーの保存領域が利用できないか、データのバージョンに互換性がないため、ローカルデータを読み込めません。保存済みのデータは変更されていません。</string>
 </resources>

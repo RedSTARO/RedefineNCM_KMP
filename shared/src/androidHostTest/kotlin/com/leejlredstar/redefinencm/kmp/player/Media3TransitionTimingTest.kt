@@ -108,7 +108,14 @@ class Media3TransitionTimingTest {
         assertEquals(Media3BlendStep.MIX, fallback.blendStep(3_000, true, true, true, false))
         assertEquals(Media3BlendStep.FINISH, fallback.blendStep(6_000, true, true, true, false))
         assertEquals(Media3BlendStep.FINISH, fallback.blendStep(500, false, true, false, true))
-        assertEquals(Media3BlendStep.KEEP_CURRENT, beat.blendStep(0, false, true, false, true, beforeEntry = true))
+    }
+
+    @Test
+    fun outgoingEofDoesNotPromoteAnIncomingDeckStillInMutedPreroll() {
+        assertEquals(Media3BlendStep.KEEP_CURRENT,
+            beat.blendStep(0, false, true, false, true, beforeEntry = true))
+        assertEquals(Media3BlendStep.FINISH,
+            beat.blendStep(0, false, true, false, true, beforeEntry = false))
     }
 
     private fun TransitionPlan.decisionAt(positionMs: Long, playing: Boolean = true, ready: Boolean = true) =

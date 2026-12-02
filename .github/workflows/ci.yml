@@ -27,6 +27,16 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 0
+      # Check the bootstrap JARs before running any Gradle code. Downstream build jobs use
+      # this same commit and gitlink and depend on this job. Gradle publishes this digest at
+      # https://downloads.gradle.org/distributions/gradle-9.1.0-wrapper.jar.sha256.
+      - name: Verify both Gradle 9.1.0 wrapper JARs
+        run: |
+          set -euo pipefail
+          expected=76805e32c009c0cf0dd5d206bddc9fb22ea42e84db904b764f3047de095493f3
+          for jar in gradle/wrapper/gradle-wrapper.jar AMLL_Jetpack_Compose/gradle/wrapper/gradle-wrapper.jar; do
+            printf '%s  %s\n' "$expected" "$jar" | sha256sum --check --strict -
+          done
       - name: Fetch tags
         run: git fetch --force --tags
 
@@ -74,6 +84,9 @@ jobs:
         run: |
           python scripts/check_tracked_secrets.py --self-test
 
+      - name: Test bounded DirectML staging with isolated ZIP fixtures
+        run: python3 scripts/test_stage_directml.py
+
       - name: Verify packaged third-party notices
         run: |
           for license in \
@@ -104,6 +117,7 @@ jobs:
           # smoke test. The lyric parsers and the AMLL engine live in the included build, whose
           # own suite :shared:jvmTest only compiles against; it runs here by its build path.
           dbus-run-session -- ./gradlew --no-daemon :shared:jvmTest
+          python3 scripts/check_native_crypto_tests.py shared/build/test-results/jvmTest
           ./gradlew :AMLL_Jetpack_Compose:amll-compose:jvmTest
           # :desktopApp:test covers the instance lock, the log file and the start-up checks.
           ./gradlew \
@@ -171,6 +185,12 @@ jobs:
             cp "$source_apk" \
               "androidApp/build/outputs/apk/release/RedefineNCM_KMP-${APP_VERSION}-${abi}-release-unsigned.apk"
           done
+
+      - name: Cold-start optimized x86_64 APK in an isolated emulator
+        timeout-minutes: 12
+        run: |
+          bash scripts/run_ci_android_smoke.sh \
+            "androidApp/build/outputs/apk/release/RedefineNCM_KMP-${APP_VERSION}-x86_64-release-unsigned.apk"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -295,6 +315,33 @@ jobs:
           path: androidApp/build/outputs/apk/release/RedefineNCM_KMP-${{ needs.test.outputs.app_version }}-${{ matrix.abi }}.apk
           if-no-files-found: error
 
+  # Check exactly the files that a release or Telegram will receive. This is a fresh runner
+  # with no signing secrets; the signing job still does not check out or execute project code.
+  verify-signed-android:
+    name: Verify final Android update packages
+    needs: [ test, sign-android ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: android-apk-release-minified-signed-*
+          path: signed-apks
+          merge-multiple: true
+      - name: Verify update key, signature schemes, version and ABI of each signed APK
+        env:
+          APP_VERSION: ${{ needs.test.outputs.app_version }}
+          VERSION_CODE: ${{ needs.test.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          sdkmanager 'build-tools;35.0.0'
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            bash scripts/verify_release_apk.sh "signed-apks/RedefineNCM_KMP-${APP_VERSION}-${abi}.apk" \
+              "$abi" "$APP_VERSION" "$VERSION_CODE" "$ANDROID_HOME/build-tools/35.0.0"
+          done
+
   # ─── Desktop · Linux ────────────────────────────────────────────────────────
   build-desktop-linux:
     name: Desktop · Linux (.deb)
@@ -338,11 +385,14 @@ jobs:
           # still-writing tar dies of SIGPIPE and dpkg-deb reports it as a failed extraction.
           dpkg-deb -c "$package" > "$RUNNER_TEMP/deb-contents.txt"
           grep -q '\.desktop$' "$RUNNER_TEMP/deb-contents.txt"
-          # The deb is built straight from the jlink runtime image createRuntimeImage makes — only
-          # packageReleaseDmg also builds an app image under binaries/main-release/app, so that is
-          # not where to look here. This image is what jpackage copies into the package.
-          runtime=desktopApp/build/compose/tmp/main/runtime/release
-          bash scripts/check_packaged_runtime.sh "$runtime" "$DESKTOP_RUNTIME_JAVA_VERSION"
+          unpacked=$(mktemp -d)
+          dpkg-deb -x "$package" "$unpacked"
+          launcher=$(find "$unpacked" -path '*/bin/RedefineNCM' -type f -print -quit)
+          test -x "$launcher"
+          # Execute the actual extracted launcher and bundled JVM; no install, GUI or account.
+          bash scripts/check_packaged_runtime.sh "$(dirname "$launcher")/../lib/runtime/release" "$DESKTOP_RUNTIME_JAVA_VERSION"
+          timeout 60 "$launcher" --verify-packaged-natives "$unpacked/desktop-probe.ok"
+          grep -Fx 'SQLite reopen and FFmpeg PCM OK' "$unpacked/desktop-probe.ok"
           mv "$package" "$(dirname "$package")/RedefineNCM_KMP-${APP_VERSION}-linux-amd64.deb"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -388,7 +438,9 @@ jobs:
           DESKTOP_RUNTIME_JAVA_HOME: ${{ steps.jdk.outputs.path }}
           DESKTOP_RUNTIME_JAVA_VERSION: ${{ steps.jdk.outputs.version }}
         run: |
-          ./gradlew :shared:jvmTest :desktopApp:test :desktopApp:packageReleaseMsi
+          # Compose's WiX download task reads Project at execution time (not configuration-cache safe).
+          ./gradlew --no-configuration-cache :shared:jvmTest :desktopApp:test :desktopApp:packageReleaseMsi :desktopApp:createReleaseDistributable
+          if ($LASTEXITCODE -ne 0) { throw 'Windows package or release app image was not produced.' }
           # The daemon holds lock files under ~/.gradle/caches, and the post-job cache save
           # then fails to archive them, so this job never kept its cache.
           ./gradlew --stop
@@ -423,6 +475,25 @@ jobs:
           }
           if ($actualVersion -ne $env:NATIVE_PACKAGE_VERSION) {
             throw "MSI ProductVersion '$actualVersion' does not match '$env:NATIVE_PACKAGE_VERSION'."
+          }
+          # Probe the same optimized app image that jpackage packages in the MSI, without
+          # installing it or starting the normal GUI. Timeout only the process we started.
+          $launcher = Get-ChildItem desktopApp/build/compose/binaries/main-release/app -Recurse -Filter RedefineNCM.exe |
+            Select-Object -First 1
+          if (-not $launcher) { throw 'Release launcher is missing.' }
+          $receipt = Join-Path $env:RUNNER_TEMP desktop-native-probe.ok
+          $stdout = Join-Path $env:RUNNER_TEMP desktop-native-probe.stdout
+          $stderr = Join-Path $env:RUNNER_TEMP desktop-native-probe.stderr
+          $probe = Start-Process -FilePath $launcher.FullName -ArgumentList @('--verify-packaged-natives', ('"' + $receipt + '"')) `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+          if (-not $probe.WaitForExit(60000)) {
+            $probe.Kill($true)
+            throw 'Packaged desktop native probe timed out.'
+          }
+          Get-Content $stderr
+          if ($probe.ExitCode -ne 0) { throw "Packaged desktop native probe failed: $($probe.ExitCode)." }
+          if (-not (Test-Path -LiteralPath $receipt) -or (Get-Content -LiteralPath $receipt -Raw).Trim() -ne 'SQLite reopen and FFmpeg PCM OK') {
+            throw 'Packaged desktop native probe did not report an SQLite and FFmpeg result.'
           }
           $target = Join-Path $package.DirectoryName "RedefineNCM_KMP-$env:APP_VERSION-windows-x64.msi"
           Move-Item -LiteralPath $package.FullName -Destination $target
@@ -485,6 +556,14 @@ jobs:
           # jvmTest executes the native MPNowPlayingInfoCenter/remote-command smoke on macOS.
           # packageReleaseDmg runs the same ProGuard release pipeline as the .msi and .deb.
           ./gradlew :shared:jvmTest :desktopApp:test :desktopApp:packageReleaseDmg
+          probe_dir=$(mktemp -d)
+          python3 - "$probe_dir" <<'PY'
+          import pathlib, subprocess, sys
+          app = next(pathlib.Path('desktopApp/build/compose/binaries/main-release/app').rglob('RedefineNCM.app'))
+          receipt = pathlib.Path(sys.argv[1]) / 'desktop-probe.ok'
+          subprocess.run([app / 'Contents/MacOS/RedefineNCM', '--verify-packaged-natives', receipt], check=True, timeout=60)
+          assert receipt.read_text(encoding='utf-8').strip() == 'SQLite reopen and FFmpeg PCM OK'
+          PY
           plist=$(find desktopApp/build/compose/binaries/main-release -path '*/RedefineNCM.app/Contents/Info.plist' -print -quit)
           test -n "$plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$NATIVE_PACKAGE_VERSION"
@@ -553,6 +632,7 @@ jobs:
         # Serially each one fits comfortably. Do not re-merge these lines.
         run: |
           ./gradlew :shared:iosSimulatorArm64Test
+          python3 scripts/check_native_crypto_tests.py shared/build/test-results/iosSimulatorArm64Test
           ./gradlew :shared:linkReleaseFrameworkIosSimulatorArm64
           ./gradlew :shared:linkReleaseFrameworkIosArm64
 
@@ -587,7 +667,7 @@ jobs:
   # ─── Telegram 通知（Android 构建和签名结束后推送）────────────────────────────────────
   notify-telegram:
     name: Notify Telegram
-    needs: [ test, build-android, sign-android ]
+    needs: [ test, build-android, sign-android, verify-signed-android ]
     if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
@@ -596,17 +676,18 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 0
-      - name: Count commits since last tag
+      - name: Count commits since the build's version tag
         id: commitcount
+        env:
+          BASE_TAG: ${{ needs.test.outputs.base_tag }}
         run: |
-          git fetch --force --tags
-          latest_tag=$(git tag --sort=-creatordate | head -n1)
-          if [ -z "$latest_tag" ]; then
-            count=$(git rev-list --count HEAD)
-          else
-            count=$(git rev-list --count "${latest_tag}..HEAD")
+          set -euo pipefail
+          count=unknown
+          if [[ "$BASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            git merge-base --is-ancestor "refs/tags/$BASE_TAG" HEAD
+            count=$(git rev-list --count "refs/tags/$BASE_TAG..HEAD")
           fi
-          echo "count=$count" >> $GITHUB_OUTPUT
+          printf 'count=%s\n' "$count" >> "$GITHUB_OUTPUT"
 
       - name: Get commit info
         id: gitinfo
@@ -615,6 +696,7 @@ jobs:
           echo "commit_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Download signed R8-minified ARM64 APK
+        if: needs.verify-signed-android.result == 'success'
         # A pattern that matches nothing is not an error, unlike a name: a failed build still
         # gets its message, without the APK.
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -638,10 +720,11 @@ jobs:
           # Each row is its job's own result, so a failure is reported, not inferred from a file.
           TEST_RESULT: ${{ needs.test.result }}
           ANDROID_RESULT: ${{ needs.build-android.result }}
-          SIGN_RESULT: ${{ needs.sign-android.result }}
+          SIGN_RESULT: ${{ needs.sign-android.result != 'success' && needs.sign-android.result || needs.verify-signed-android.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          APK=$(find dist/android -name "RedefineNCM_KMP-${VERSION}-arm64-v8a.apk" 2>/dev/null | head -1)
+          set -euo pipefail
+          APK="dist/android/RedefineNCM_KMP-${VERSION}-arm64-v8a.apk"
 
           # ✅ success, ⏭️ skipped (an earlier job failed), ❌ failed or cancelled.
           status() {
@@ -652,7 +735,9 @@ jobs:
             esac
           }
 
-          MSG=$(printf '%s' "$RAW_MSG" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+          # Telegram captions have a 1024-character limit after entity parsing. Clip the
+          # untrusted subject by characters before HTML escaping; never cut an entity in half.
+          MSG=$(python3 -c 'import html, os; print(html.escape(os.environ["RAW_MSG"][:200]))')
 
           CAPTION=$(printf '<b>RedefineNCM KMP</b>  ·  <code>%s</code>\n\n📝 %s\n🔖 <code>%s</code>  ·  <code>%s</code>  ·  +%s commits\n\n──────────────────\n🧪 Tests    %s\n🤖 Android  %s  build  %s  signed APKs (4 ABIs)\n\n<a href="%s">查看其他平台构建进度与 CI 产物</a>' \
             "$REF" "$MSG" "$VERSION" "$SHA" "$COUNT" \
@@ -661,29 +746,25 @@ jobs:
 
           API="https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}"
 
-          if [ -n "$APK" ] && [ -f "$APK" ]; then
-            # Desktop packages bundle the JVM and exceed Telegram's 50 MB bot-API limit;
-            # only the APK is uploaded. Other platform results are on the linked CI run.
-            CAPTION_FILE=$(mktemp)
-            printf '%s' "$CAPTION" > "$CAPTION_FILE"
-            curl -sS -X POST "${API}/sendDocument" \
-              -F chat_id="${TELEGRAM_CHAT_ID}" \
+          if [[ $SIGN_RESULT == success ]]; then
+            # A verified build must have the expected artifact; don't silently send text instead.
+            test -s "$APK"
+            curl --fail --silent --show-error --max-time 120 -X POST "${API}/sendDocument" \
+              --form-string "chat_id=${TELEGRAM_CHAT_ID}" \
               -F "document=@${APK}" \
-              -F "caption=<${CAPTION_FILE}" \
-              -F parse_mode=HTML
-            rm -f "$CAPTION_FILE"
+              --form-string "caption=${CAPTION}" \
+              --form-string 'parse_mode=HTML' | jq -e '.ok == true' >/dev/null
           else
-            # No APK — text-only status message
-            curl -sS -X POST "${API}/sendMessage" \
+            curl --fail --silent --show-error --max-time 30 -X POST "${API}/sendMessage" \
               -H 'Content-Type: application/json' \
               --data "$(jq -n --arg c "$TELEGRAM_CHAT_ID" --arg t "$CAPTION" \
-                '{"chat_id":$c,"text":$t,"parse_mode":"HTML"}')"
+                '{"chat_id":$c,"text":$t,"parse_mode":"HTML"}')" | jq -e '.ok == true' >/dev/null
           fi
 
   # ─── GitHub Release (tag only) ──────────────────────────────────────────────
   release:
     name: GitHub Release
-    needs: [ test, sign-android, build-web, build-desktop-linux, build-desktop-windows, build-desktop-macos, build-ios ]
+    needs: [ test, verify-signed-android, build-web, build-desktop-linux, build-desktop-windows, build-desktop-macos, build-ios ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

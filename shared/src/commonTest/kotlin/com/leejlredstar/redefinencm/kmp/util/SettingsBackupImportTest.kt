@@ -56,14 +56,39 @@ class SettingsBackupImportTest {
     }
 
     @Test
-    fun aRejectedWriteStillRefreshesAnyPartiallyAppliedPreferences() = runTest {
-        var refreshed = false
+    fun rejectedValidationNeverAppliesOrRefreshesAnything() = runTest {
         val result = importSettingsBackup(
-            "{}", { false }, { error("No durable barrier for a rejected write") },
-            { refreshed = true }, {}, { error("No library import") },
+            "{}", { false }, { error("No durable barrier for rejected validation") },
+            { error("No applied snapshot") }, { error("No reload") }, { error("No library import") },
         )
-        assertTrue(refreshed)
         assertIs<SettingsBackupImportResult.Rejected>(result)
+    }
+
+    @Test
+    fun synchronousSetterFailureIsNotMisreportedAsAnInvalidFile() = runTest {
+        val events = mutableListOf<String>()
+        val result = importSettingsBackup(
+            withLibrary,
+            { events += "first-key"; error("second key failed") },
+            { events += "flush" }, {}, { events += "durable-snapshot" },
+            { error("No library import") },
+        )
+        assertIs<SettingsBackupImportResult.SettingsSaveFailed>(result)
+        assertEquals(listOf("first-key", "flush", "durable-snapshot"), events)
+    }
+
+    @Test
+    fun invalidLibrarySectionDoesNotPreventDurablePreferences() = runTest {
+        val written = mutableMapOf<String, Boolean>()
+        var committed = false
+        val result = importSettingsBackup(
+            """{"searchPrediction":false,"localLibrary":"invalid"}""",
+            { text -> applySettingsBackup(text, { _, _ -> }, { key, value -> written[key] = value }) },
+            { committed = true }, {}, {}, { error("Invalid library must not be written") },
+        )
+        assertIs<SettingsBackupImportResult.LibraryFailed>(result)
+        assertTrue(committed)
+        assertEquals(mapOf(SettingKeys.SEARCH_PREDICTION to false), written)
     }
 
     @Test

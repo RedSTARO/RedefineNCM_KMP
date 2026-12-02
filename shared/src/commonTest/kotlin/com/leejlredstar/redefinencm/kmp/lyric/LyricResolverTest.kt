@@ -1,4 +1,4 @@
-﻿package com.leejlredstar.redefinencm.kmp.lyric
+package com.leejlredstar.redefinencm.kmp.lyric
 
 import com.leejlredstar.redefinencm.kmp.data.provider.ProviderItemId
 import com.leejlredstar.redefinencm.kmp.data.provider.ProviderLyric
@@ -7,6 +7,8 @@ import com.leejlredstar.redefinencm.kmp.data.api.dto.Lyric
 import com.leejlredstar.redefinencm.kmp.data.api.dto.LyricLrc
 import com.leejlredstar.amll.compose.lyric.LyricParser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -18,6 +20,60 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 
 class LyricResolverTest {
+    @Test
+    fun preferredSourceCanReplaceAnEqualPrecisionRetainedFallback() = runTest {
+        val preferred = found(LyricSource.AMLL_TTML, LyricCapabilityLevel.LINE_SYNCED)
+        val fallback = found(LyricSource.NCM_BACKEND, LyricCapabilityLevel.LINE_SYNCED)
+        var available = false
+        val resolver = LyricResolver(listOf(
+            object : LyricSourceProvider {
+                override val source = LyricSource.AMLL_TTML
+                override fun load(query: LyricQuery): Flow<LyricProviderResult> =
+                    flowOf(if (available) preferred else LyricProviderResult.NoMatch)
+            },
+            fakeProvider(LyricSource.NCM_BACKEND, mutableListOf(), fallback),
+        ))
+        val query = LyricQuery(songId = 1)
+        val mode = LyricSourceMode.TTML_PREFERRED
+        assertEquals(LyricResolution.Found(fallback.document), resolver.resolveLatest(query, mode))
+        available = true
+        assertEquals(LyricResolution.Found(preferred.document), resolver.resolveLatest(query, mode))
+        assertEquals(LyricResolution.Found(preferred.document), resolver.cachedResolution(query, mode))
+    }
+
+    @Test
+    fun revokedTtmlInFlightCannotBecomeAnEmittedOrCachedCandidate() = runTest {
+        val gate = LyricSourceModeGate()
+        gate.completeInitialLoad(LyricSourceMode.TTML_PREFERRED)
+        val entered = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val calls = mutableListOf<LyricSource>()
+        val fallback = found(LyricSource.NCM_BACKEND)
+        val resolver = LyricResolver(
+            providers = listOf(
+                object : LyricSourceProvider {
+                    override val source = LyricSource.AMLL_TTML
+                    override fun load(query: LyricQuery): Flow<LyricProviderResult> = flow {
+                        calls += source
+                        entered.complete(Unit)
+                        finish.await()
+                        emit(found(source, LyricCapabilityLevel.TTML_FULL))
+                    }
+                },
+                fakeProvider(LyricSource.NCM_BACKEND, calls, fallback),
+            ),
+            allows = gate::allows,
+        )
+        val query = LyricQuery(songId = 1)
+        val result = async { resolver.resolveLatest(query, LyricSourceMode.TTML_PREFERRED) }
+        entered.await()
+        gate.update(LyricSourceMode.BACKEND_ONLY)
+        finish.complete(Unit)
+        assertEquals(LyricResolution.Found(fallback.document), result.await())
+        assertEquals(LyricResolution.Found(fallback.document), resolver.cachedResolution(query, LyricSourceMode.TTML_PREFERRED))
+        assertEquals(listOf(LyricSource.AMLL_TTML, LyricSource.NCM_BACKEND), calls)
+    }
+
     @Test
     fun ttmlPreferredFallsBackToBackendOnNoMatch() = runTest {
         val calls = mutableListOf<LyricSource>()

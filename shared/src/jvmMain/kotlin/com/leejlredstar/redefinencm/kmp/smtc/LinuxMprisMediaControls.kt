@@ -1,6 +1,7 @@
 package com.leejlredstar.redefinencm.kmp.smtc
 
 import com.leejlredstar.redefinencm.kmp.player.PlatformPlayer
+import com.leejlredstar.redefinencm.kmp.player.PlayerState
 import com.leejlredstar.redefinencm.kmp.player.PlayerQueueSnapshot
 import java.awt.EventQueue
 import java.awt.Window
@@ -64,9 +65,12 @@ internal class LinuxMprisMediaControls(
                         MediaControlsIntegrator.metadata,
                         player.queueSnapshot,
                         player.volume,
-                        player.positionDiscontinuity,
-                    ) { metadata, queue, volume, discontinuity ->
-                        MprisState(metadata, queue, volume.toDouble().coerceIn(0.0, 1.0), discontinuity)
+                        combine(player.positionDiscontinuity, player.playbackOccurrence, player.state) { revision, occurrence, state ->
+                            MprisPlayback(revision, occurrence, state)
+                        },
+                        service.stoppedOccurrence,
+                    ) { metadata, queue, volume, playback, stopped ->
+                        MprisState(metadata, queue, volume.toDouble().coerceIn(0.0, 1.0), playback, stopped)
                     }.collect(service::update)
                 }
                 _lastError.value = null
@@ -119,31 +123,44 @@ interface MprisPlayer : DBusInterface {
     class Seeked(path: String, val position: Long) : DBusSignal(path, position)
 }
 
-private data class MprisState(
+internal data class MprisPlayback(val discontinuity: Long = 0, val occurrence: Long = 0, val state: PlayerState = PlayerState.IDLE)
+
+internal data class MprisState(
     val metadata: MediaControlMetadata = MediaControlMetadata(),
     val queue: PlayerQueueSnapshot = PlayerQueueSnapshot(),
     val volume: Double = 1.0,
     /** Counts the player's jumps in position: seeks from anywhere, not only through D-Bus. */
-    val discontinuity: Long = 0L,
+    val playback: MprisPlayback = MprisPlayback(),
+    val stoppedOccurrence: Long? = null,
 ) {
-    val hasTrack: Boolean get() = queue.currentMedia != null || metadata.title.isNotBlank()
+    val hasTrack: Boolean get() = queue.currentMedia != null
     val playbackStatus: String get() = when {
-        !hasTrack -> "Stopped"
-        metadata.isPlaying -> "Playing"
+        !hasTrack || playback.state == PlayerState.ENDED || playback.state == PlayerState.ERROR || playback.state == PlayerState.IDLE -> "Stopped"
+        playback.state == PlayerState.PLAYING -> "Playing"
+        stoppedOccurrence == playback.occurrence && playback.state == PlayerState.PAUSED -> "Stopped"
         else -> "Paused"
     }
 
     val trackPath: DBusPath?
-        get() = if (!hasTrack) null else DBusPath(mprisTrackPath(queue.currentMedia?.id ?: metadata.title))
+        get() = if (!hasTrack) null else DBusPath(mprisTrackPath(queue.currentMedia!!.id) + "_occ" + playback.occurrence)
 }
 
-private class MprisService(
+/** Advancing/selecting a new occurrence is metadata, not a seek in the existing one. */
+internal fun mprisSeekedPosition(previous: MprisState, next: MprisState, position: Long): Long? =
+    position.coerceAtLeast(0).takeIf {
+        next.hasTrack && previous.trackPath == next.trackPath &&
+            next.playback.discontinuity != previous.playback.discontinuity
+    }
+
+internal class MprisService(
     private val player: PlatformPlayer,
     private val window: Window?,
     private val onRaise: (() -> Unit)?,
 ) : MprisMediaPlayer2, MprisPlayer, Properties {
     @Volatile
     private var state = MprisState()
+    val stoppedOccurrence = MutableStateFlow<Long?>(null)
+    private var receivedInitialState = false
 
     @Volatile
     private var connection: DBusConnection? = null
@@ -154,6 +171,7 @@ private class MprisService(
 
     fun update(next: MprisState) {
         val previous = state
+        if (next.playback.state == PlayerState.PLAYING) stoppedOccurrence.compareAndSet(next.stoppedOccurrence, null)
         state = next
 
         val changed = linkedMapOf<String, Variant<*>>()
@@ -183,25 +201,12 @@ private class MprisService(
                 ),
             )
         }
-        seekedSignalFor(previous, next)?.let { positionMs ->
+        val signalPosition = if (receivedInitialState) mprisSeekedPosition(previous, next, player.position.value) else null
+        receivedInitialState = true
+        signalPosition?.let { positionMs ->
             connection?.sendMessage(
                 MprisPlayer.Seeked(MPRIS_OBJECT_PATH, positionMs * MICROSECONDS_PER_MILLISECOND),
             )
-        }
-    }
-
-    /**
-     * The position a client extrapolates from is corrected only by Seeked. It was sent for seeks
-     * through D-Bus alone, so a seek in the app, a lyric tap or a track restored part-way left the
-     * system widget showing the old time.
-     */
-    private fun seekedSignalFor(previous: MprisState, next: MprisState): Long? {
-        if (!next.hasTrack) return null
-        val position = player.position.value.coerceAtLeast(0L)
-        return when {
-            next.discontinuity != previous.discontinuity -> position
-            next.trackPath != previous.trackPath && position > 0L -> position
-            else -> null
         }
     }
 
@@ -233,12 +238,21 @@ private class MprisService(
     override fun Next() = player.seekToNext()
     override fun Previous() = player.seekToPrevious()
     override fun Pause() = player.pause()
-    override fun PlayPause() = player.togglePlayPause()
-    override fun Play() = player.play()
+    override fun PlayPause() {
+        stoppedOccurrence.value = null
+        player.togglePlayPause()
+    }
+
+    override fun Play() {
+        stoppedOccurrence.value = null
+        player.play()
+    }
 
     override fun Stop() {
+        if (player.currentMedia.value == null) return
         player.pause()
         seekTo(0L)
+        stoppedOccurrence.value = player.playbackOccurrence.value
     }
 
     override fun Seek(offset: Long) {
@@ -318,7 +332,7 @@ private class MprisService(
                 "Shuffle" to Variant(current.queue.shuffleEnabled),
                 "Metadata" to Variant(metadataFor(current), "a{sv}"),
                 "Volume" to Variant(current.volume),
-                "Position" to Variant(current.metadata.position.coerceAtLeast(0L) * MICROSECONDS_PER_MILLISECOND),
+                "Position" to Variant(player.position.value.coerceAtLeast(0L) * MICROSECONDS_PER_MILLISECOND),
                 "MinimumRate" to Variant(1.0),
                 "MaximumRate" to Variant(1.0),
                 "CanGoNext" to Variant(canGoNext(current)),

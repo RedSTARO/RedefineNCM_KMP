@@ -26,15 +26,16 @@ actual object LocalMediaAssetStorage {
     actual suspend fun replaceLyrics(
         songId: Long,
         files: List<LocalTextMediaAsset>,
+        canPublish: () -> Boolean,
     ) {
         val validated = validateLocalLyricAssets(songId, files)
         mutex.withLock {
             withContext(Dispatchers.IO) {
                 val context = KoinPlatform.getKoin().get<Context>()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    replaceMediaStoreLyrics(context, songId, validated)
+                    replaceMediaStoreLyrics(context, songId, validated, canPublish)
                 } else {
-                    replaceLegacyLyrics(songId, validated)
+                    replaceLegacyLyrics(songId, validated, canPublish)
                 }
             }
         }
@@ -43,17 +44,20 @@ actual object LocalMediaAssetStorage {
     actual suspend fun readLyrics(
         songId: Long,
         fileNames: Set<String>,
+        canRead: () -> Boolean,
     ): List<LocalTextMediaAsset> {
         val requestedFileNames = validateLocalLyricFileNames(songId, fileNames)
         if (requestedFileNames.isEmpty()) return emptyList()
         return mutex.withLock {
             withContext(Dispatchers.IO) {
+                if (!canRead()) return@withContext emptyList()
                 val context = KoinPlatform.getKoin().get<Context>()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     queryMediaStoreAssetRows(context, songId)
                         .filter { it.fileName in requestedFileNames }
                         .sortedBy { it.fileName }
                         .map { row ->
+                            if (!canRead()) return@withContext emptyList()
                             val content = context.contentResolver.openInputStream(row.uri)
                                 ?.bufferedReader(Charsets.UTF_8)
                                 ?.use { it.readText() }
@@ -64,7 +68,7 @@ actual object LocalMediaAssetStorage {
                     legacyAssetFiles(songId, ::isLocalLyricSidecarFileName)
                         .filter { it.name in requestedFileNames }
                         .sortedBy { it.name }
-                        .map { LocalTextMediaAsset(it.name, it.readText(Charsets.UTF_8)) }
+                        .map { if (!canRead()) return@withContext emptyList(); LocalTextMediaAsset(it.name, it.readText(Charsets.UTF_8)) }
                 }
             }
         }
@@ -272,7 +276,7 @@ private fun privateArtworkFiles(
                 strings.coverFolderUnreadable(directory)
             }.asSequence()
         }
-        .filter(File::isFile)
+        .filter(::isAndroidRegularFile)
         .filter { isLocalArtworkSidecarFileName(songId, it.name) }
         .toList()
 
@@ -292,7 +296,7 @@ private fun privateArtworkFileNames(context: Context): List<String> =
                 strings.coverFolderUnreadable(directory)
             }.asSequence()
         }
-        .filter(File::isFile)
+        .filter(::isAndroidRegularFile)
         .map { it.name }
         .toList()
 
@@ -307,7 +311,7 @@ private fun deletePrivateArtworkAssets(
                 strings.coverFolderUnreadable(directory)
             }.asSequence()
         }
-        .filter(File::isFile)
+        .filter(::isAndroidRegularFile)
         .filter {
             isLocalArtworkSidecarFileName(songId, it.name) ||
                 isLocalMediaAssetTransactionFileName(songId, it.name)
@@ -326,6 +330,7 @@ private fun privateArtworkDirectories(context: Context): List<File> =
             check(directory.isDirectory) {
                 strings.coverFolderNotDirectory(directory)
             }
+            recoverLocalMediaAssetBackups(directory, strings.downloadFolder, ::renameLegacyAsset)
         }
 
 internal fun ensureAndroidPrivateArtworkDirectory(storageRoot: File): File {
@@ -359,6 +364,7 @@ private fun replaceMediaStoreLyrics(
     context: Context,
     songId: Long,
     files: List<LocalTextMediaAsset>,
+    canPublish: () -> Boolean,
 ) {
     val inserted = mutableListOf<Pair<Uri, String>>()
     val backups = mutableListOf<AndroidMediaAssetBackup>()
@@ -372,6 +378,7 @@ private fun replaceMediaStoreLyrics(
             )
             inserted += uri to file.fileName
         }
+        requireLyricPublishAllowed(canPublish)
         backupMediaStoreAssets(
             context = context,
             songId = songId,
@@ -379,6 +386,7 @@ private fun replaceMediaStoreLyrics(
             backups = backups,
         )
         inserted.forEach { (uri, targetName) ->
+            requireLyricPublishAllowed(canPublish)
             publishMediaStoreAsset(context, uri, targetName)
         }
     } catch (failure: Throwable) {
@@ -597,6 +605,7 @@ internal fun androidLyricMimeType(fileName: String): String = when {
 private fun replaceLegacyLyrics(
     songId: Long,
     files: List<LocalTextMediaAsset>,
+    canPublish: () -> Boolean,
 ) {
     replaceLocalMediaAssetFiles(
         directory = ensureLegacyAssetDirectory(),
@@ -605,6 +614,7 @@ private fun replaceLegacyLyrics(
         },
         displaced = legacyAssetFiles(songId, ::isLocalLyricSidecarFileName),
         move = ::renameLegacyAsset,
+        canPublish = canPublish,
     )
 }
 
@@ -623,14 +633,18 @@ private fun renameLegacyAsset(source: File, target: File) {
 
 private val LEGACY_DOWNLOAD_DIRECTORY_LABEL: String get() = strings.downloadFolder
 
+private fun recoverLegacyAssetDirectory(): File = legacyAssetDirectory().also { directory ->
+    recoverLocalMediaAssetBackups(directory, LEGACY_DOWNLOAD_DIRECTORY_LABEL, ::renameLegacyAsset)
+}
+
 private fun legacyAssetFileNames(): List<String> =
-    localMediaAssetFileNames(legacyAssetDirectory(), LEGACY_DOWNLOAD_DIRECTORY_LABEL)
+    localMediaAssetFileNames(recoverLegacyAssetDirectory(), LEGACY_DOWNLOAD_DIRECTORY_LABEL)
 
 private fun legacyAssetFiles(
     songId: Long,
     predicate: (Long, String) -> Boolean,
 ): List<File> = localMediaAssetFiles(
-    directory = legacyAssetDirectory(),
+    directory = recoverLegacyAssetDirectory(),
     songId = songId,
     label = LEGACY_DOWNLOAD_DIRECTORY_LABEL,
     predicate = predicate,

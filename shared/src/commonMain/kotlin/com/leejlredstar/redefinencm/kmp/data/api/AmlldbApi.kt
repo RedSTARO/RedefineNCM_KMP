@@ -56,8 +56,9 @@ class AmlldbApi(
     externalHttpClient: ExternalHttpClient,
 ) {
     private val client = externalHttpClient.client
-    suspend fun findByNcmId(songId: Long): AmlldbTtmlResult {
+    suspend fun findByNcmId(songId: Long, canAccess: () -> Boolean = { true }): AmlldbTtmlResult {
         require(songId > 0) { "songId must be positive" }
+        if (!canAccess()) return AmlldbTtmlResult.NoMatch
 
         var fallbackFailure: AmlldbTtmlResult? = null
         val directLookup = withTimeoutOrNull(DIRECT_LOOKUP_TIMEOUT_MILLIS) {
@@ -79,8 +80,10 @@ class AmlldbApi(
                 fallbackFailure = AmlldbTtmlResult.Unavailable(direct.reason)
         }
 
+        if (!canAccess()) return AmlldbTtmlResult.NoMatch
         val searchFetch = try {
             withTimeoutOrNull(SEARCH_LOOKUP_TIMEOUT_MILLIS) {
+                if (!canAccess()) return@withTimeoutOrNull null
                 // Streamed, like getTtml: client.post() would read the whole body before the limit.
                 client.preparePost(SEARCH_ENDPOINT) {
                     contentType(ContentType.Application.Json)
@@ -130,7 +133,7 @@ class AmlldbApi(
                     return fallbackFailure ?: AmlldbTtmlResult.NoMatch
                 }
                 val file = exact.safeFileName()!!
-                return downloadSearchResult(file, fallbackFailure)
+                return downloadSearchResult(file, fallbackFailure, canAccess)
             }
         }
     }
@@ -138,6 +141,7 @@ class AmlldbApi(
     private suspend fun downloadSearchResult(
         file: String,
         previousFailure: AmlldbTtmlResult?,
+        canAccess: () -> Boolean,
     ): AmlldbTtmlResult {
         var failure = previousFailure
         for ((endpointName, url) in listOf(
@@ -145,8 +149,9 @@ class AmlldbApi(
             "github-raw" to "$GITHUB_RAW_ENDPOINT/$file",
         )) {
             val fetch = withTimeoutOrNull(FILE_LOOKUP_TIMEOUT_MILLIS) {
-                getTtml(url)
+                if (canAccess()) getTtml(url) else TextFetch.NotFound
             } ?: TextFetch.Failed(strings.amllDbLyricsDownloadTimeout)
+            if (!canAccess()) return AmlldbTtmlResult.NoMatch
             when (val result = fetch) {
                 is TextFetch.Found -> {
                     if (result.text.looksLikeTtml()) {

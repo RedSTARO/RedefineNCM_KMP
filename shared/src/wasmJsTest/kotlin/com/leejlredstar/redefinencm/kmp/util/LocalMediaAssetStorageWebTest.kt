@@ -26,6 +26,24 @@ import kotlin.test.assertTrue
 
 class LocalMediaAssetStorageWebTest {
     @Test
+    fun policyRevokedAfterStagingLeavesExistingBackendSidecarUntouched() = runTest {
+        val songId = 7_777_780L
+        val backend = LocalTextMediaAsset("$songId.lyric.lrc", "[00:01.00]Synthetic")
+        val ttml = LocalTextMediaAsset("$songId.lyric.ttml", "<tt></tt>")
+        try {
+            LocalMediaAssetStorage.replaceLyrics(songId, listOf(backend))
+            var policyChecks = 0
+            assertFails {
+                LocalMediaAssetStorage.replaceLyrics(songId, listOf(ttml)) { ++policyChecks == 1 }
+            }
+            assertTrue(policyChecks > 1)
+            assertEquals(listOf(backend), LocalMediaAssetStorage.readLyrics(songId, setOf(backend.fileName, ttml.fileName)))
+        } finally {
+            LocalMediaAssetStorage.deleteAssets(songId)
+        }
+    }
+
+    @Test
     fun opfsSidecarsReplaceReadResolveAndDeleteRoundTrip() = runTest {
         val songId = 7_777_778L
         LocalMediaAssetStorage.deleteAssets(songId)

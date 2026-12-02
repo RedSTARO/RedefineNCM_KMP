@@ -39,40 +39,47 @@ class QQProvider(
         settings.getBooleanAsync(SettingKeys.QQ_ENABLED, false) &&
             settings.getStringAsync(SettingKeys.QQ_SERVER, SettingKeys.QQ_SERVER_DEFAULT).isNotBlank()
 
-    override suspend fun search(keyword: String, limit: Int, offset: Int): List<ProviderTrack> {
-        if (keyword.isBlank() || !isAvailable()) return emptyList()
+    override suspend fun search(keyword: String, limit: Int, offset: Int): List<ProviderTrack> =
+        searchPage(keyword, limit, offset).tracks
+
+    override suspend fun searchPage(keyword: String, limit: Int, offset: Int): ProviderSearchPage {
+        if (keyword.isBlank() || !isAvailable()) return ProviderSearchPage(emptyList(), null)
         renewCredentialOnce()
         // Null is a transport failure, not an empty result set (see NeteaseProvider.search).
         // This backend pages by page number rather than by offset.
-        val response = api.search(keyword, limit, page = offset / limit.coerceAtLeast(1) + 1)
+        val page = offset / limit.coerceAtLeast(1) + 1
+        val response = api.search(keyword, limit, page = page)
             ?: throw ProviderUnavailableException(id, strings.qqServerNoResponse)
-        return response.song
-            .filter { it.mid.isNotBlank() }
-            .map { it.toProviderTrack() }
+        val tracks = response.song.filter { it.mid.isNotBlank() }.map { it.toProviderTrack() }
+        val nextPage = when {
+            response.song.isEmpty() -> null
+            response.nextpage > page -> response.nextpage
+            response.nextpage != 0 -> null
+            response.totalNum > offset + response.song.size || response.song.size >= limit -> page + 1
+            else -> null
+        }
+        return ProviderSearchPage(tracks, nextPage?.let { (it - 1L) * limit }?.takeIf { it in 1..Int.MAX_VALUE }?.toInt())
     }
 
     override suspend fun playlistDetail(id: ProviderItemId): ProviderPlaylist? {
         if (id.provider != MusicProviderId.QQ || !isAvailable()) return null
         val listId = id.rawId.toLongOrNull() ?: return null
         renewCredentialOnce()
-        val pages = collectQQPlaylistPages(MaxPlaylistPages) { page ->
-            api.playlistDetail(listId, PlaylistPageSize, page)
-        }
-        val first = pages.firstOrNull() ?: return null
-        val tracks = pages.flatMap { page ->
-            page.songs.filter { it.mid.isNotBlank() }.map { it.toProviderTrack() }
-        }
+        val pages = withTimeoutOrNull(90_000) {
+            collectQQPlaylistPages(MaxPlaylistPages) { page ->
+                if (isAvailable()) api.playlistDetail(listId, PlaylistPageSize, page) else null
+            }
+        } ?: return null
+        val first = pages.first()
+        if (first.info?.id?.let { it > 0 && it != listId } == true) return null
+        val tracks = pages.flatMap { page -> page.songs.map { it.toProviderTrack() } }
         val info = first.info
         return ProviderPlaylist(
             id = id,
             name = info?.title.orEmpty(),
             coverUrl = info?.picurl.orEmpty(),
             description = info?.desc.orEmpty(),
-            trackCount = when {
-                info != null && info.songnum > 0 -> info.songnum
-                first.total > 0 -> first.total
-                else -> tracks.size
-            },
+            trackCount = tracks.size,
             tracks = tracks,
         )
     }
@@ -153,28 +160,27 @@ class QQProvider(
 
         /** The gateway pages playlists; 200 a page keeps a typical list to one or two calls. */
         const val PlaylistPageSize = 200
-        const val MaxPlaylistPages = 10
+        const val MaxPlaylistPages = 500
     }
 }
 
-/**
- * Reads a playlist page by page until the gateway clears `hasmore`, a page comes back empty or
- * unanswered, or [maxPages] is reached. A page that fails after others succeeded ends the walk
- * with what was read rather than dropping the playlist; the first page failing yields nothing.
- */
+/** An unanswered, malformed or non-advancing page never turns a prefix into a full list. */
 internal suspend fun collectQQPlaylistPages(
     maxPages: Int,
     fetchPage: suspend (page: Int) -> QQSonglistDetail?,
-): List<QQSonglistDetail> {
+): List<QQSonglistDetail>? {
     val pages = ArrayList<QQSonglistDetail>()
-    var pageNumber = 1
-    while (pageNumber <= maxPages) {
-        val page = fetchPage(pageNumber) ?: break
+    val seen = mutableSetOf<String>()
+    var expected = 0
+    for (number in 1..maxPages) {
+        val page = fetchPage(number) ?: return null
+        expected = maxOf(expected, page.total, page.info?.songnum ?: 0)
+        if (page.songs.any { it.mid.isBlank() || !seen.add(it.mid) }) return null
         pages += page
-        if (page.hasmore == 0 || page.songs.isEmpty()) break
-        pageNumber += 1
+        if (page.hasmore == 0) return pages.takeIf { expected == 0 || seen.size == expected }
+        if (page.songs.isEmpty() || expected > 100_000) return null
     }
-    return pages
+    return null
 }
 
 /** The rows of the gateway's file-type table this app plays. */

@@ -49,19 +49,41 @@ internal class NcmProtocolClient(
     } + ".${clock()}.01.0"
     private var publicKey: XeapiPublicKeyState? = null
     private var anonymousCookie: String? = null
+    private var rejectedAnonymousCookie: String? = null
     // Session keys and NMTID belong to a credential, not to the last request to finish.
     private val sessions = linkedMapOf<String, Session>()
     private class Session(var id: String = "", var key: ByteArray? = null, var nmtid: String = "", var nmtidProbesLeft: Int = 3)
 
     suspend fun credential(): String = store.credential()
 
-    suspend fun execute(call: NcmEndpointCall, credential: String): NcmProtocolResponse {
+    suspend fun execute(call: NcmEndpointCall, credential: String, isCurrent: () -> Boolean = { true }): NcmProtocolResponse {
         val deviceId = deviceId()
-        val account = ncmCookieMap(credential)
-        val anonymous = if (account["MUSIC_U"].isNullOrEmpty() && account["MUSIC_A"].isNullOrEmpty()) {
-            ncmCookieMap(ensureAnonymous())
-        } else emptyMap()
-        return executePrepared(call, anonymous + account + call.cookieOverrides, deviceId, credential)
+        val account = ncmCookieMap(credential).filterValues(String::isNotBlank)
+        // Explicit user-supplied credentials are never replaced or retried as an anonymous account.
+        if (account.containsKey("MUSIC_U") || account.containsKey("MUSIC_A")) {
+            return executePrepared(call, account + call.cookieOverrides, deviceId, credential, isCurrent)
+        }
+        val anonymous = ensureAnonymous()
+        val result = executePrepared(call, ncmCookieMap(anonymous) + account + call.cookieOverrides, deviceId, anonymous, isCurrent)
+        if (!result.rejectsAnonymousCredential()) return result
+        rejectAnonymous(anonymous)
+        if (!call.mayRetryAnonymous || !isCurrent()) return result
+        val replacement = ensureAnonymous()
+        return executePrepared(call, ncmCookieMap(replacement) + account + call.cookieOverrides, deviceId, replacement, isCurrent)
+            .also { if (it.rejectsAnonymousCredential()) rejectAnonymous(replacement) }
+    }
+
+    private fun NcmProtocolResponse.rejectsAnonymousCredential(): Boolean =
+        status == 401 || (body as? JsonObject)?.get("code")?.jsonPrimitive?.intOrNull in setOf(301, 401)
+
+    private suspend fun rejectAnonymous(rejected: String) = anonymousLock.withLock {
+        if (anonymousCookie == rejected) {
+            anonymousCookie = null
+            // Clear memory even if the disk write fails. Do not reopen the same persisted token
+            // while the process is running, or allow a late refusal to wipe a replacement.
+            rejectedAnonymousCookie = rejected
+            store.write(NCM_ANONYMOUS_KEY, "")
+        }
     }
 
     private suspend fun deviceId(): String = bootstrapLock.withLock {
@@ -75,7 +97,7 @@ internal class NcmProtocolClient(
     private suspend fun ensureAnonymous(): String = anonymousLock.withLock {
         anonymousCookie?.let { return@withLock it }
         val saved = store.read(NCM_ANONYMOUS_KEY)
-        if (!ncmCookieMap(saved)["MUSIC_A"].isNullOrBlank()) {
+        if (saved != rejectedAnonymousCookie && !ncmCookieMap(saved)["MUSIC_A"].isNullOrBlank()) {
             anonymousCookie = saved
             return@withLock saved
         }
@@ -167,6 +189,7 @@ internal class NcmProtocolClient(
         originalCookie: Map<String, String>,
         deviceId: String,
         credential: String,
+        isCurrent: () -> Boolean = { true },
     ): NcmProtocolResponse {
         require(call.crypto in setOf(NcmEndpointCrypto.EAPI, NcmEndpointCrypto.WEAPI, NcmEndpointCrypto.XEAPI, NcmEndpointCrypto.API)) {
             "Protocol is not used by the native NetEase endpoint allowlist"
@@ -242,22 +265,10 @@ internal class NcmProtocolClient(
                 }
             }
         }
+        check(isCurrent()) { "NetEase account binding changed" }
         val response = wire.request(url, headers = headers, body = encodeForm(form))
-        // Ciphertext is arbitrary binary and can start with '{' or '['. Only a complete valid
-        // JSON document may bypass XEAPI response decryption; sniffing its first byte is unsafe.
-        val isPlainJson = runCatching {
-            ApiJson.parseToJsonElement(response.body.decodeToString(throwOnInvalidSequence = true)) is JsonObject
-        }.getOrDefault(false)
-        val plaintext = if (call.crypto == NcmEndpointCrypto.XEAPI && !isPlainJson) {
-            envelope.decryptXeapiResponse(response.body)
-        } else response.body
-        val decoded = if (plaintext.size >= 2 && plaintext[0] == 0x1f.toByte() && plaintext[1] == 0x8b.toByte()) {
-            NcmCompression.gunzip(plaintext)
-        } else plaintext
-        val body = runCatching { ApiJson.parseToJsonElement(decoded.decodeToString()) }.getOrElse {
-            // Do not include raw response text (including HTML) in a throwable or application log.
-            throw IllegalStateException("Invalid NetEase protocol response (${response.status})")
-        }
+        val body = decodeProtocolObject(response.body, call.crypto == NcmEndpointCrypto.XEAPI)
+            ?: throw IllegalStateException("Invalid NetEase protocol response (${response.status})")
         val cookies = response.cookies.map { it.replace(Regex("(?i);?\\s*Domain=[^;]*"), "") }
         stateLock.withLock {
             val target = sessions.getOrPut(scope) { Session() }
@@ -272,9 +283,28 @@ internal class NcmProtocolClient(
             }
             while (sessions.size > 4) sessions.remove(sessions.keys.first())
         }
-        val code = body.jsonObject["code"]?.jsonPrimitive?.intOrNull?.takeUnless { it == 0 } ?: response.status
+        val code = body["code"]?.jsonPrimitive?.intOrNull?.takeUnless { it == 0 } ?: response.status
         val status = if (code in setOf(201, 302, 400, 502, 800, 801, 802, 803)) 200 else code.takeIf { it in 101..599 } ?: 400
         return NcmProtocolResponse(status, body, cookies)
+    }
+
+    private fun decodeProtocolObject(bytes: ByteArray, encryptedPossible: Boolean): JsonObject? {
+        fun parse(candidate: ByteArray, sniff: Boolean): JsonObject? = runCatching {
+            val payload = if (candidate.size >= 2 && candidate[0] == 0x1f.toByte() && candidate[1] == 0x8b.toByte()) {
+                NcmCompression.gunzip(candidate)
+            } else candidate
+            if (sniff) {
+                val first = payload.firstOrNull { it != 32.toByte() && it !in 9.toByte()..13.toByte() }
+                if (first != '{'.code.toByte()) return null
+            }
+            ApiJson.parseToJsonElement(payload.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
+        }.getOrNull()
+
+        // A brace can also be the first ciphertext byte; only a successful full parse proves
+        // plaintext. Preserve that object rather than parsing it again for the caller.
+        return parse(bytes, sniff = encryptedPossible) ?: if (encryptedPossible) {
+            parse(envelope.decryptXeapiResponse(bytes), sniff = false)
+        } else null
     }
 
     private fun processCookies(original: Map<String, String>, deviceId: String, session: Session, protocol: NcmEndpointCrypto, now: Long): Map<String, String> {

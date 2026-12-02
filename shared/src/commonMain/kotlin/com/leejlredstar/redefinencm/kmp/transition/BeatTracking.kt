@@ -108,10 +108,10 @@ private fun peakFrames(logits: FloatArray): List<Int> {
     val peaks = mutableListOf<Int>()
     for (i in logits.indices) {
         val value = logits[i]
-        if (value <= 0f) continue
+        if (!value.isFinite() || value <= 0f) continue
         var isMax = true
         for (j in maxOf(0, i - 3)..minOf(logits.lastIndex, i + 3)) {
-            if (logits[j] > value) {
+            if (logits[j].isFinite() && logits[j] > value) {
                 isMax = false
                 break
             }

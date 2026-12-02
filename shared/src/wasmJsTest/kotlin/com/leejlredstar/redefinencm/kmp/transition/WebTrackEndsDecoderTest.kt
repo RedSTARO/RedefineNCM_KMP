@@ -2,6 +2,8 @@
 
 package com.leejlredstar.redefinencm.kmp.transition
 
+import com.leejlredstar.redefinencm.kmp.util.DownloadRequestItem
+import com.leejlredstar.redefinencm.kmp.util.WebDownloadStorage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -28,6 +30,27 @@ class WebTrackEndsDecoderTest {
             assertTrue(abs(head.samples[100] - 0.25f) < 0.001f)
             assertTrue(abs(tail.samples[100] + 0.25f) < 0.001f)
         } finally { releaseWaveUrl(url) }
+    }
+
+    @Test
+    fun opfsAudioDecodesWithNetworkFetchForbidden() = runTest {
+        val id = 7_777_798L
+        val url = makeAnalysisWaveUrl(BeatModelFeatures.SAMPLE_RATE_HZ)
+        try {
+            val stored = WebDownloadStorage.download(
+                DownloadRequestItem(id, "standard", "standard", "Test", "Test", "", url),
+                "$id.wav", { _, _ -> },
+            )
+            installForbiddenFetch()
+            try {
+                val result = assertNotNull(WebTrackEndsDecoder().decode(assertNotNull(stored.uri), 2_000, 0))
+                assertEquals(6_000L, result.durationMs)
+                assertEquals(4_000L, result.tail?.startMs)
+            } finally { restoreFetch() }
+        } finally {
+            releaseWaveUrl(url)
+            WebDownloadStorage.delete(id)
+        }
     }
 
     @Test
@@ -60,6 +83,12 @@ class WebTrackEndsDecoderTest {
     });
 }""")
 private external fun installWaitingFetch(started: () -> Unit)
+
+@JsFun("""() => {
+    globalThis.__redefineAnalysisFetchTest = {saved: globalThis.fetch};
+    globalThis.fetch = () => { throw new Error('OPFS analysis unexpectedly used fetch'); };
+}""")
+private external fun installForbiddenFetch()
 
 @JsFun("() => globalThis.__redefineAnalysisFetchTest.aborted")
 private external fun fetchWasAborted(): Boolean

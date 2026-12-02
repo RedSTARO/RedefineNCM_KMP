@@ -1,12 +1,18 @@
 package com.leejlredstar.redefinencm.kmp.data.api
 
+import com.leejlredstar.redefinencm.kmp.data.auth.LoginRequestGuard
+import com.leejlredstar.redefinencm.kmp.data.auth.QQCredential
+import com.leejlredstar.redefinencm.kmp.data.auth.QQGatewaySession
+import com.leejlredstar.redefinencm.kmp.data.auth.normalizeGatewayRoot
 import io.ktor.client.HttpClient
 import io.ktor.client.request.HttpRequestBuilder
-import io.ktor.client.request.get
+import io.ktor.client.request.prepareGet
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
 import io.ktor.client.statement.HttpResponse
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.utils.io.readRemaining
+import kotlinx.io.readByteArray
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
@@ -34,16 +40,17 @@ import kotlinx.serialization.json.intOrNull
  * `search_type=0` is songs, `file_type` is a row of the gateway's file-type table.
  */
 class QQMusicApi(
-    private val client: HttpClient,
-    private val baseUrl: suspend () -> String,
-    private val cookie: suspend () -> String = { "" },
-    /**
-     * Called when the gateway refuses (401) a request that carried an account, with the account it
-     * carried. True means the request is sent once more with the account stored by then (see
-     * `QQCredentialRenewer.renewAfterRejection`). The renewal's own requests never come back here.
-     */
-    private val onRejected: (suspend (rejectedCredential: String) -> Boolean)? = null,
+    client: HttpClient,
+    baseUrl: suspend () -> String = { "" },
+    cookie: suspend () -> String = { "" },
+    private val onRejected: (suspend (QQGatewaySession) -> QQGatewaySession?)? = null,
+    private val gatewaySession: suspend () -> QQGatewaySession? = {
+        normalizeGatewayRoot(baseUrl())?.let { QQGatewaySession(it, cookie().trim()) }
+    },
 ) {
+    private val client = client.config { followRedirects = false; expectSuccess = false }
+
+    internal suspend fun session(): QQGatewaySession? = gatewaySession()
     /** One page of song hits; null when the gateway could not be reached or errored. */
     suspend fun search(keyword: String, num: Int, page: Int = 1): QQSearchData? =
         fetchData<QQSearchData>("search/search_by_type") {
@@ -102,20 +109,13 @@ class QQMusicApi(
      * FastAPI serves. It touches no QQ upstream, so a check costs the gateway nothing.
      */
     suspend fun ping(address: String): Boolean {
-        val root = address.trim().trimEnd('/')
-        if (root.isEmpty()) return false
-        return try {
-            client.get("$root/openapi.json").status.value in 200..299
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            false
-        }
+        val root = normalizeGatewayRoot(address) ?: return false
+        return request(root, "openapi.json", "", {}) { it.status.value in 200..299 } == true
     }
 
-    /** The public header of an account's profile (its name and avatar), by encrypted UIN. */
-    suspend fun userHomepage(encryptUin: String): QQUserHomepage? =
-        fetchData<QQUserHomepage>("user/$encryptUin/homepage")
+    /** Identity must not be queried with a stale account's encrypted UIN. */
+    suspend fun userHomepage(encryptUin: String, expectedCredential: String? = null): QQUserHomepage? =
+        fetchEnvelope<QQUserHomepage>("user/$encryptUin/homepage", expectedCredential = expectedCredential)?.data
 
     // The login routes obtain a new account, so a refusal there is never a reason to renew the old
     // one; the renewal routes are what a refusal elsewhere calls, so they must not call back.
@@ -133,19 +133,28 @@ class QQMusicApi(
      * The gateway encodes a boolean route as code 0/-1 with null data, not as data:true/false.
      * Never inspect its default account: an anonymous client has no credential to renew.
      */
-    suspend fun credentialExpired(): Boolean? {
-        val account = cookie().trim().takeIf(String::isNotEmpty) ?: return null
-        val body = fetchBody("login/check_expired", renewOnRejection = false, block = {}, accountOverride = account)
-            ?: return null
+    suspend fun credentialExpired(): Boolean? = session()?.let { credentialExpired(it) }
+
+    internal suspend fun credentialExpired(expected: QQGatewaySession): Boolean? {
+        if (expected.credential.isEmpty()) return null
+        val body = fetchBody("login/check_expired", false, {}, expected = expected) ?: return null
         return parseQQCredentialExpired(body)
     }
 
-    /** Renews the account sent as the cookie; the answer is the account to store from now on. */
-    suspend fun refreshCredential(): QQGatewayCredential? {
-        val account = cookie().trim().takeIf(String::isNotEmpty) ?: return null
-        return fetchEnvelope<QQGatewayCredential>(
-            "login/refresh_credential", renewOnRejection = false, accountOverride = account,
-        )?.data
+    suspend fun refreshCredential(): QQGatewayCredential? = session()?.let { refresh(it).credential }
+
+    /** Distinguish a definite refusal from a transient failure so later calls can recover. */
+    internal suspend fun refresh(expected: QQGatewaySession): QQRefreshResult {
+        if (expected.credential.isEmpty() || session()?.matches(expected) != true) return QQRefreshResult()
+        return request(expected.root, "login/refresh_credential", expected.credential, {}) { response ->
+            if (response.status == HttpStatusCode.Unauthorized || response.status == HttpStatusCode.Forbidden) {
+                QQRefreshResult(refused = true)
+            } else {
+                val body = response.gatewayBody() ?: return@request QQRefreshResult()
+                QQRefreshResult(ApiJson.decodeFromString<QQApiResponse<QQGatewayCredential>>(body)
+                    .takeIf { it.code == SuccessCode }?.data)
+            }
+        } ?: QQRefreshResult()
     }
 
     /** Asks QQ to text a login code; the answer's `event` is 0 sent, 1 captcha wanted, 2 too frequent. */
@@ -177,10 +186,10 @@ class QQMusicApi(
     private suspend inline fun <reified T> fetchEnvelope(
         path: String,
         renewOnRejection: Boolean = true,
-        accountOverride: String? = null,
+        expectedCredential: String? = null,
         noinline block: HttpRequestBuilder.() -> Unit = {},
     ): QQApiResponse<T>? {
-        val body = fetchBody(path, renewOnRejection, block, accountOverride) ?: return null
+        val body = fetchBody(path, renewOnRejection, block, expectedCredential = expectedCredential) ?: return null
         return try {
             ApiJson.decodeFromString<QQApiResponse<T>>(body).takeIf { it.code == SuccessCode }
         } catch (cancelled: CancellationException) {
@@ -190,60 +199,73 @@ class QQMusicApi(
         }
     }
 
-    /**
-     * The body of a 2xx answer, or null for a transport failure or any other status. A 401 to a
-     * request that carried an account goes to [onRejected] first, and the request is sent once
-     * more if that renewed the account.
-     */
     private suspend fun fetchBody(
         path: String,
         renewOnRejection: Boolean,
         block: HttpRequestBuilder.() -> Unit,
-        accountOverride: String? = null,
+        expected: QQGatewaySession? = null,
+        expectedCredential: String? = null,
     ): String? {
-        val root = baseUrl().trimEnd('/')
-        if (root.isEmpty()) return null
-        return try {
-            val account = accountOverride ?: cookie().trim()
-            var response = send("$root/$path", account, block)
-            if (
-                response.status == HttpStatusCode.Unauthorized &&
-                account.isNotEmpty() &&
-                renewOnRejection &&
-                onRejected?.invoke(account) == true
-            ) {
-                response = send("$root/$path", cookie().trim(), block)
-            }
-            // The gateway answers 4xx with a JSON body; decoding that as the success shape would
-            // yield an empty result that reads like "no such song".
-            if (response.status.value !in 200..299) null else response.bodyAsText()
-        } catch (cancelled: CancellationException) {
-            // A cancelled caller is not a dead gateway. Swallowing this would turn switching QR
-            // methods mid-poll into a "服务器无响应" banner on the next method's page.
-            throw cancelled
-        } catch (_: Exception) {
-            null
+        val initial = session() ?: return null
+        if (expected != null && !initial.matches(expected)) return null
+        if (expectedCredential != null && initial.credential != expectedCredential) return null
+        // Login obtains a new account. Do not expose a pre-existing credential on these routes.
+        val cookie = if (expected != null || renewOnRejection) initial.credential else ""
+        val first = send(initial.root, path, cookie, block) ?: return null
+        if (first.status != HttpStatusCode.Unauthorized || cookie.isEmpty() || !renewOnRejection) {
+            return first.body.takeIf { session()?.sameContext(initial) == true }
         }
+        val retry = onRejected?.invoke(initial) ?: return null
+        val oldAccount = QQCredential.parse(cookie) ?: return null
+        if (!retry.sameContext(initial) || QQCredential.parse(retry.credential)?.musicId != oldAccount.musicId ||
+            session()?.matches(retry) != true) return null
+        return send(retry.root, path, retry.credential, block)?.body
+            ?.takeIf { session()?.sameContext(retry) == true }
     }
 
-    private suspend fun send(
-        url: String,
-        account: String,
+    private data class Answer(val status: HttpStatusCode, val body: String?)
+
+    private suspend fun send(root: String, path: String, cookie: String, block: HttpRequestBuilder.() -> Unit): Answer? =
+        request(root, path, cookie, block) { response -> Answer(response.status, response.gatewayBody()) }
+
+    private suspend fun <T> request(
+        root: String,
+        path: String,
+        cookie: String,
         block: HttpRequestBuilder.() -> Unit,
-    ): HttpResponse = client.get(url) {
-        // Credentials travel per request rather than being installed into the gateway, so one
-        // gateway can serve several clients and the Android build can sign in at all.
-        if (account.isNotEmpty()) header(HttpHeaders.Cookie, account)
-        block()
+        read: suspend (HttpResponse) -> T,
+    ): T? = try {
+        LoginRequestGuard.checkCurrent()
+        client.prepareGet(root + path) {
+            if (cookie.isNotEmpty()) header(HttpHeaders.Cookie, cookie)
+            block()
+        }.execute { response -> read(response) }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
     }
+
+    private suspend fun HttpResponse.gatewayBody(): String? =
+        if (status.value in 200..299) readServerBodyAtMost(MaxResponseBytes) else null
 
     companion object {
         const val SuccessCode = 0
         private const val SearchTypeSong = 0
+        internal const val MaxResponseBytes = 4 * 1024 * 1024
 
         /** The one CDN host that serves the gateway's `purl` paths. */
         const val StreamHost = "https://dl.stream.qqmusic.qq.com/"
     }
+}
+
+internal data class QQRefreshResult(val credential: QQGatewayCredential? = null, val refused: Boolean = false)
+
+/** With a streaming HttpStatement, cap even chunked/decoded bodies; do not trust Content-Length. */
+internal suspend fun HttpResponse.readServerBodyAtMost(maxBytes: Int): String? {
+    if (headers[HttpHeaders.ContentLength]?.toLongOrNull()?.let { it > maxBytes } == true) return null
+    val bytes = bodyAsChannel().readRemaining(maxBytes.toLong() + 1).readByteArray()
+    return bytes.takeIf { it.size <= maxBytes }?.decodeToString()
 }
 
 /** Parse only the expiry route; -1 on other routes still means a failed operation. */

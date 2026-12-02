@@ -198,16 +198,19 @@ internal class DeckMixer(
             blend?.let { mix(it, target, produced, read) }
             produced += read
             outputFrames += read
-            afterFrames()
             if (read < chunk) {
                 val active = blend
                 if (active != null) {
-                    // The outgoing track ran out inside the blend: the incoming one takes over.
-                    finishBlend(active, keepIncoming = true)
-                    continue
+                    // An interrupted source is not natural EOF, and an incoming decoder that
+                    // already ran out cannot take over. Keep the published occurrence on failure.
+                    val keepIncoming = active.swapped || (!primary.source.interrupted && !active.incoming.ended &&
+                        outputFrames > active.startFrame && (active.fadeFrom == null || active.keepIncoming))
+                    finishBlend(active, keepIncoming)
+                    if (keepIncoming) continue
                 }
                 break
             }
+            afterFrames()
         }
         return produced
     }
@@ -285,6 +288,12 @@ internal class DeckMixer(
         val got = if (active.incoming.ended) 0 else active.incoming.source.read(incoming, 0, frames)
         if (got < frames) {
             active.incoming.ended = true
+            if (!active.swapped) {
+                // The standby failed before taking ownership. Do not fade the live deck into
+                // silence, and do not publish a swap clock mark for an exhausted decoder.
+                finishBlend(active, keepIncoming = false)
+                return
+            }
             incoming.fill(0f, got * channels, frames * channels)
         }
         active.incoming.sourceFrame += got

@@ -129,14 +129,18 @@ data class LocalTrack(
     }
 }
 
+internal expect suspend fun <T> withLocalLibraryWriteLock(block: suspend () -> T): T
+
 /**
  * Reads and writes the local library, one JSON document in the `LocalLibrary` table.
  *
  * Writes are serialized and each rewrites the document; pages follow [updates], so a track added
  * from a song's menu shows on the playlist page without the page asking again.
  */
-class LocalLibraryStore(
+class LocalLibraryStore internal constructor(
     private val database: AppDatabase,
+    private val localAccount: LocalAccount? = null,
+    private val beforeCommit: suspend () -> Unit = {},
     private val now: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) {
     private val writes = Mutex()
@@ -159,6 +163,9 @@ class LocalLibraryStore(
 
     suspend fun snapshot(): LocalLibraryDocument = writes.withLock { load() }
 
+    /** Export must not silently carry an older tab's library or the last known good snapshot. */
+    suspend fun snapshotForBackup(): LocalLibraryDocument = writes.withLock { load(force = true) }
+
     suspend fun reload(): Result<Unit> = writes.withLock {
         try { load(force = true); Result.success(Unit) }
         catch (cancelled: CancellationException) { throw cancelled }
@@ -169,7 +176,7 @@ class LocalLibraryStore(
         change { library ->
             val time = now()
             val playlist = LocalPlaylist(
-                id = newId(time),
+                id = newId(time, library.playlists.mapTo(mutableSetOf()) { it.id }),
                 name = name.trim().ifEmpty { UntitledPlaylistName },
                 createdAtMillis = time,
                 updatedAtMillis = time,
@@ -209,7 +216,7 @@ class LocalLibraryStore(
         val time = now()
         val track = LocalTrack.from(media, time) ?: error(strings.songUnidentifiable)
         val favorites = library.favorites ?: LocalPlaylist(
-            id = newId(time),
+            id = newId(time, library.playlists.mapTo(mutableSetOf()) { it.id }),
             name = FavoritesName,
             kind = LocalPlaylist.Kind.FAVORITES,
             createdAtMillis = time,
@@ -229,50 +236,64 @@ class LocalLibraryStore(
      * and nothing here is removed. Favourites from another device join these favourites rather
      * than making a second list.
      */
-    suspend fun importPlaylists(imported: List<LocalPlaylist>): Result<Int> = change { library ->
-        var playlists = library.playlists
-        imported.forEach { incoming ->
-            val localFavorites = playlists.firstOrNull { it.kind == LocalPlaylist.Kind.FAVORITES }
-            playlists = when {
-                incoming.kind == LocalPlaylist.Kind.FAVORITES && localFavorites != null -> {
-                    val held = localFavorites.tracks.mapTo(mutableSetOf()) { it.key }
-                    val merged = localFavorites.copy(
-                        tracks = localFavorites.tracks + incoming.tracks.filter { held.add(it.key) },
-                        updatedAtMillis = now(),
-                    )
-                    playlists.map { if (it.id == localFavorites.id) merged else it }
-                }
-                playlists.any { it.id == incoming.id } ->
-                    playlists.map { if (it.id == incoming.id) incoming else it }
-                else -> playlists + incoming
+    suspend fun importPlaylists(imported: List<LocalPlaylist>): Result<Int> = change(fromBackup = true) { library ->
+        LocalLibraryDocument(imported).requireValid()
+        val importedOrdinary = imported.filter { it.kind == LocalPlaylist.Kind.PLAYLIST }.associateBy { it.id }
+        val ordinary = library.userPlaylists.map { importedOrdinary[it.id] ?: it } +
+            importedOrdinary.values.filter { library.playlist(it.id)?.kind != LocalPlaylist.Kind.PLAYLIST }
+        val importedFavorites = imported.firstOrNull { it.kind == LocalPlaylist.Kind.FAVORITES }
+        val localFavorites = library.favorites
+        val favorites = when {
+            localFavorites == null -> importedFavorites
+            importedFavorites == null -> localFavorites
+            else -> {
+                val held = localFavorites.tracks.mapTo(mutableSetOf()) { it.key }
+                val joined = importedFavorites.tracks.filter { held.add(it.key) }
+                if (joined.isEmpty()) localFavorites else localFavorites.copy(
+                    tracks = localFavorites.tracks + joined,
+                    updatedAtMillis = now(),
+                )
             }
+        }?.let { list ->
+            val ordinaryIds = ordinary.mapTo(mutableSetOf()) { it.id }
+            // An ordinary playlist's identity has to survive the next export/import. Favourites
+            // are matched by kind, so move that list instead of replacing it on an ID conflict.
+            if (list.id in ordinaryIds) list.copy(id = newId(now(), ordinaryIds)) else list
         }
-        library.copy(playlists = playlists) to imported.size
+        library.copy(playlists = listOfNotNull(favorites) + ordinary) to imported.size
     }
 
     private suspend fun <T> change(
+        fromBackup: Boolean = false,
         transform: (LocalLibraryDocument) -> Pair<LocalLibraryDocument, T>,
     ): Result<T> = writes.withLock {
         try {
-            // From the stored document, not this process's copy: a second browser tab may have
-            // changed it since, and a change made from the older copy would write that away.
-            val (updated, answer) = transform(load(force = true))
-            updated.requireValid()
-            currentCoroutineContext().ensureActive()
-            withContext(NonCancellable) {
-                withContext(Dispatchers.Default) {
-                    database.localLibraryQueries.upsert(LibraryJson.encodeToString(LocalLibraryDocument.serializer(), updated))
+            withLocalLibraryWriteLock {
+                // The fresh read, transform, and upsert all happen under the same origin-wide
+                // lock on Web. A lock around only the upsert still loses a successful edit.
+                val (updated, answer) = transform(load(force = true))
+                updated.requireValid()
+                beforeCommit()
+                val commit: suspend () -> Unit = {
+                    currentCoroutineContext().ensureActive()
+                    withContext(NonCancellable) {
+                        withContext(Dispatchers.Default) {
+                            database.localLibraryQueries.upsert(LibraryJson.encodeToString(LocalLibraryDocument.serializer(), updated))
+                        }
+                        current.value = updated
+                    }
                 }
-                // A cancelled page must not leave memory behind the already committed row.
-                current.value = updated
+                if (fromBackup || localAccount == null) commit()
+                else localAccount.withEnabledLibrary(commit)
+                Result.success(answer)
             }
-            Result.success(answer)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             Result.failure(failure)
         }
     }
+
 
     /** The document, read from the table the first time; called under [writes]. */
     private suspend fun load(force: Boolean = false): LocalLibraryDocument {
@@ -281,7 +302,7 @@ class LocalLibraryStore(
             withContext(Dispatchers.Default) {
                 val stored = database.localLibraryQueries.select().executeAsOneOrNull()
                 if (stored == null) LocalLibraryDocument()
-                else LibraryJson.decodeFromString(LocalLibraryDocument.serializer(), stored).also { it.requireValid() }
+                else decodeLibrary(stored)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -302,24 +323,16 @@ class LocalLibraryStore(
         return copy(playlists = playlists.map { if (it.id == id) change(it) else it })
     }
 
-    /** These identities become Compose list keys and player IDs; reject before publishing. */
-    private fun LocalLibraryDocument.requireValid() {
-        require(
-            playlists.map { it.id }.toSet().size == playlists.size &&
-                playlists.count { it.kind == LocalPlaylist.Kind.FAVORITES } <= 1 &&
-                playlists.all { playlist ->
-                    playlist.id.isNotBlank() &&
-                        playlist.tracks.all { it.provider.isNotBlank() && it.rawId.isNotBlank() } &&
-                        playlist.tracks.map { it.key }.toSet().size == playlist.tracks.size
-                },
-        ) { strings.localPlaylistsInvalidData }
-    }
-
-    private fun newId(time: Long): String = "local-$time-${Random.nextInt(0, 1_000_000)}"
+    private fun newId(time: Long, taken: Set<String>): String = generateSequence {
+        "local-$time-${Random.nextLong().toULong().toString(16)}"
+    }.first { it !in taken }
 
     companion object {
         val FavoritesName: String get() = strings.localLikes
         val UntitledPlaylistName: String get() = strings.untitledPlaylist
+
+        internal fun decodeLibrary(json: String): LocalLibraryDocument =
+            LibraryJson.decodeFromString(LocalLibraryDocument.serializer(), json).also { it.requireValid() }
 
         internal val LibraryJson = Json {
             // Each edit replaces the owned row. Silently dropping a future field or
@@ -327,6 +340,23 @@ class LocalLibraryStore(
             encodeDefaults = true
         }
     }
+}
+
+/** These identities become Compose list keys and player IDs; reject before publishing. */
+internal fun LocalLibraryDocument.requireValid() {
+    require(
+        playlists.map { it.id }.toSet().size == playlists.size &&
+            playlists.count { it.kind == LocalPlaylist.Kind.FAVORITES } <= 1 &&
+            playlists.all { playlist ->
+                playlist.id.isNotBlank() &&
+                    playlist.tracks.all { track ->
+                        track.provider.isNotBlank() && track.provider == track.provider.trim() && ':' !in track.provider &&
+                            track.rawId.isNotBlank() && track.rawId == track.rawId.trim() &&
+                            track.itemId?.let { it.mediaId.toProviderItemIdOrNull() == it } != false
+                    } &&
+                    playlist.tracks.map { it.key }.toSet().size == playlist.tracks.size
+            },
+    ) { strings.localPlaylistsInvalidData }
 }
 
 /** The cause stays available for diagnosis; user messages never include the stored JSON. */

@@ -1,6 +1,7 @@
 package com.leejlredstar.redefinencm.kmp
 
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
 import com.leejlredstar.redefinencm.kmp.player.PlatformPlayer
 
 /**
@@ -32,6 +33,38 @@ fun appShortcutFor(key: Key, command: Boolean, shift: Boolean): AppShortcut? = w
     key == Key.DirectionDown && command -> AppShortcut.VolumeDown
     key == Key.F && command -> AppShortcut.Search
     else -> null
+}
+
+/** Tracks Space across the desktop window's preview and post-control key phases. */
+class SpaceShortcutPress {
+    private var held = false
+    private var firstDown = false
+    private var armed = false
+
+    fun preview(type: KeyEventType) {
+        if (type == KeyEventType.KeyDown) {
+            firstDown = !held
+            if (firstDown) armed = false
+            held = true
+        } else if (type == KeyEventType.KeyUp) {
+            held = false
+            firstDown = false
+        }
+    }
+
+    fun afterControls(type: KeyEventType, eligible: Boolean): Boolean {
+        if (type == KeyEventType.KeyDown && firstDown && eligible) armed = true
+        if (type != KeyEventType.KeyUp) return false
+        val activate = eligible && armed
+        armed = false
+        return activate
+    }
+
+    fun reset() {
+        held = false
+        firstDown = false
+        armed = false
+    }
 }
 
 /** Carries out the shortcut; false when it does not apply now, so the key is left alone. */

@@ -124,6 +124,20 @@ class LocalMediaAssetFilesTest {
     }
 
     @Test
+    fun recoversParkedSidecarWithoutOverwritingPublishedOrLookalikeFiles() {
+        val parked = backupLocalMediaAssetFile(directory, "1.lyric.lrc").apply { writeText("old") }
+        val superseded = backupLocalMediaAssetFile(directory, "1.cover.png").apply { writeText("older") }
+        val current = write("1.cover.png", "new")
+        val lookalike = write(".1.lyric.ttml.not-a-transaction.asset-backup", "unrelated")
+        recoverLocalMediaAssetBackups(directory, "test", ::rename)
+        assertEquals("old", File(directory, "1.lyric.lrc").readText())
+        assertFalse(parked.exists())
+        assertEquals("new", current.readText())
+        assertEquals("older", superseded.readText())
+        assertEquals("unrelated", lookalike.readText())
+    }
+
+    @Test
     fun listingIgnoresAMissingDirectoryAndRejectsAFile() {
         assertTrue(localMediaAssetFileNames(File(directory, "absent"), "test").isEmpty())
         val notADirectory = write("plain.txt", "x")

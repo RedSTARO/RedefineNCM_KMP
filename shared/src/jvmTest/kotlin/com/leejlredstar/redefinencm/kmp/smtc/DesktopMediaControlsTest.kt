@@ -104,9 +104,13 @@ class DesktopMediaControlsTest {
                 MprisPlayer::class.java,
             )
 
-            awaitCondition {
-                properties.GetAll(MPRIS_PLAYER_INTERFACE)["PlaybackStatus"]?.value == "Playing"
-            }
+            fun playbackStatus() = properties.GetAll(MPRIS_PLAYER_INTERFACE)["PlaybackStatus"]?.value
+
+            // Loading a queue leaves the player paused. Presentation metadata can lag or disagree;
+            // the exported status must follow the real player before and after an MPRIS command.
+            awaitCondition { playbackStatus() == "Paused" }
+            remote.Play()
+            awaitCondition { player.isPlaying.value && playbackStatus() == "Playing" }
             val metadata = properties.GetAll(MPRIS_PLAYER_INTERFACE)["Metadata"]?.value
                 as Map<String, Variant<*>>
             assertEquals("First", metadata.getValue("xesam:title").value)
@@ -114,14 +118,19 @@ class DesktopMediaControlsTest {
             val trackPath = metadata.getValue("mpris:trackid").value as DBusPath
 
             remote.Pause()
-            awaitCondition { !player.isPlaying.value }
+            awaitCondition { !player.isPlaying.value && playbackStatus() == "Paused" }
             remote.Play()
-            awaitCondition { player.isPlaying.value }
+            awaitCondition { player.isPlaying.value && playbackStatus() == "Playing" }
 
             remote.SetPosition(trackPath, 12_000_000L)
             awaitCondition { player.position.value == 12_000L }
             remote.Seek(-2_000_000L)
             awaitCondition { player.position.value == 10_000L }
+            remote.Stop()
+            awaitCondition { playbackStatus() == "Stopped" && player.position.value == 0L }
+            assertEquals("101", player.queueSnapshot.value.currentMedia?.id)
+            remote.Play()
+            awaitCondition { player.isPlaying.value && playbackStatus() == "Playing" }
 
             remote.Next()
             awaitCondition { player.queueSnapshot.value.currentMedia?.id == "102" }

@@ -8,25 +8,22 @@ float32 weights; the accelerators choose their own compute precision (the Neural
 LiteRT's GPU backend run float16), which is why the float16 check below exists.
 """
 import argparse
+from copy import deepcopy
 
 import numpy as np
 import torch
 
 from export_beat_this import load
+from model_parity import compare_logits
 
 
 def check_float16(exported, probe):
-    """Accelerators run this model in float16; make sure nothing overflows or drifts badly."""
+    """Check compute precision without ever quantizing the float32 export's source weights."""
     with torch.inference_mode():
-        ref = exported(probe).float()
-        half = exported.half()(probe.half()).float()
-    exported.float()
-    finite = bool(torch.isfinite(half).all())
-    diff = (ref - half).abs().max().item()
-    agree = ((ref > 0) == (half > 0)).float().mean().item()
-    print(f"float16: finite={finite} max |diff|={diff:.3f} sign agreement={agree:.5f}")
-    if not finite:
-        raise SystemExit("the model overflows in float16")
+        ref = exported(probe).float().numpy()
+        half = deepcopy(exported).half()(probe.half()).float().numpy()
+    compare_logits("float16", ref, half, shape=(1, probe.shape[1], 2),
+                   max_abs=0.20, min_sign=0.995, sign_margin=0.05)
 
 
 def main():
@@ -47,7 +44,8 @@ def main():
         with torch.inference_mode():
             ref = exported(probe).numpy()
         out = np.asarray(edge(probe))
-        print(f"tflite (CPU interpreter) max |diff| = {np.abs(out - ref).max():.2e}")
+        compare_logits("tflite CPU parity", ref, out, shape=(1, args.frames, 2),
+                       max_abs=1e-3, sign_margin=1e-3)
         edge.export(args.tflite)
         print(f"wrote {args.tflite}")
 

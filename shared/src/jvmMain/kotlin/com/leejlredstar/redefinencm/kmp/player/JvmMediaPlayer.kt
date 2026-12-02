@@ -141,9 +141,10 @@ class JvmMediaPlayer(
     private fun currentQueueModel(): PlayQueue<MediaInfo> = currentQueueClaim().model
 
     /** The line's position mapped back to a track, or null when nothing is playing. */
-    private fun clockReading(): ClockReading? {
+    private fun clockReading(generation: Long): ClockReading? {
         val audioLine = line ?: return null
         val playbackClock = clock ?: return null
+        if (generation != playbackGeneration || audioLine !== line) return null
         return playbackClock.at(runCatching { audioLine.longFramePosition }.getOrDefault(0L))
     }
 
@@ -153,10 +154,10 @@ class JvmMediaPlayer(
         pollJob = scope.launch {
             while (isActive) {
                 if (_isPlaying.value) {
-                    clockReading()?.let { reading -> onClockReading(reading, generation) }
-                    releaseStuckWrite()
+                    clockReading(generation)?.let { reading -> onClockReading(reading, generation, onlyWhilePlaying = true) }
+                    releaseStuckWrite(generation)
                 }
-                publishTransitionBlend()
+                publishTransitionBlend(generation)
                 delay(100)
             }
         }
@@ -168,9 +169,9 @@ class JvmMediaPlayer(
      * Stopping the line returns the write short, which the render loop takes as the device lost.
      * Done on a thread of its own: a dead device may hold the stop as well.
      */
-    private fun releaseStuckWrite() {
+    private fun releaseStuckWrite(generation: Long): Unit = synchronized(playbackLock) {
         val startedAt = writeStartedAt
-        if (startedAt == 0L || pauseRequested) return
+        if (generation != playbackGeneration || startedAt == 0L || pauseRequested) return
         if (System.nanoTime() - startedAt < LOST_LINE_NANOS) return
         val stuck = line ?: return
         writeStartedAt = 0L
@@ -182,10 +183,10 @@ class JvmMediaPlayer(
         }
     }
 
-    private fun onClockReading(reading: ClockReading, generation: Long) {
+    private fun onClockReading(reading: ClockReading, generation: Long, onlyWhilePlaying: Boolean = false) {
         synchronized(queueOperationLock) {
             synchronized(playbackLock) {
-                if (generation != playbackGeneration) return
+                if (generation != playbackGeneration || (onlyWhilePlaying && (pauseRequested || !_isPlaying.value))) return
                 val current = currentQueueModel().currentItem ?: return
                 if (reading.deckSequence == publishedDeckSequence) {
                     if (reading.mediaId == current.id) _position.value = reading.positionMs
@@ -198,7 +199,7 @@ class JvmMediaPlayer(
 
     private fun syncAudibleSelection() {
         val generation = playbackGeneration
-        clockReading()?.let { onClockReading(it, generation) }
+        clockReading(generation)?.let { onClockReading(it, generation) }
     }
 
     /**
@@ -233,7 +234,8 @@ class JvmMediaPlayer(
      * frames. The two tracks are looked up in the queue by the ids of the blend's plan: the queue
      * has moved on at the swap, but both stay in it until the blend ends.
      */
-    private fun publishTransitionBlend() {
+    private fun publishTransitionBlend(generation: Long): Unit = synchronized(queueOperationLock) {
+        if (!isPlaybackCurrent(generation)) return
         val frame = line?.let { runCatching { it.longFramePosition }.getOrNull() }
         val heard = if (_isPlaying.value && frame != null) mixer?.blendAt(frame) else null
         if (heard == null) {
@@ -588,7 +590,7 @@ class JvmMediaPlayer(
                         next.model.currentItem,
                     )
                 ) {
-                    _position.value = _duration.value.coerceAtLeast(0L)
+                    _position.value = maxOf(_position.value, _duration.value, 0L)
                     _state.value = PlayerState.ENDED
                 }
             }
@@ -833,17 +835,15 @@ class JvmMediaPlayer(
     }
 
     override fun seekTo(positionMs: Long) {
-        syncAudibleSelection()
-        markPositionDiscontinuity()
-        seekOffsetMs = positionMs.coerceAtLeast(0)
-        _position.value = seekOffsetMs
-        if (
-            _state.value == PlayerState.ENDED &&
-            (_duration.value <= 0L || seekOffsetMs < _duration.value)
-        ) {
-            _state.value = PlayerState.PAUSED
-        }
         synchronized(queueOperationLock) {
+            syncAudibleSelection()
+            val durationMs = _duration.value
+            seekOffsetMs = if (durationMs > 0L) positionMs.coerceIn(0L, durationMs) else positionMs.coerceAtLeast(0L)
+            _position.value = seekOffsetMs
+            markPositionDiscontinuity()
+            if (_state.value == PlayerState.ENDED && (durationMs <= 0L || seekOffsetMs < durationMs)) {
+                _state.value = PlayerState.PAUSED
+            }
             val claim = currentQueueClaim()
             val current = claim.model.currentItem
             if (current != null && (_isPlaying.value || _state.value == PlayerState.BUFFERING)) {
@@ -860,6 +860,7 @@ class JvmMediaPlayer(
         synchronized(queueOperationLock) {
             val autoplay = _isPlaying.value || _state.value == PlayerState.BUFFERING
             val previous = currentQueueModel()
+            if (previous.positionInPlayOrder <= 0) return
             val next = mutateQueue(invalidatesPlaybackClaim = true) { it.previous(repeat = false) }
             if (next.model.currentIndex != previous.currentIndex) onTrackChanged(next, autoplay)
         }
@@ -877,6 +878,8 @@ class JvmMediaPlayer(
                     next.model.currentItem,
                 )
             ) {
+                syncAudibleSelection()
+                seekOffsetMs = _position.value
                 cancelPlaybackSession()
                 _isPlaying.value = false
                 _state.value = PlayerState.ENDED

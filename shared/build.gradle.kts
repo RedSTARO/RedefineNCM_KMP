@@ -1,3 +1,5 @@
+import org.gradle.process.ExecOperations
+import javax.inject.Inject
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 import org.gradle.api.DefaultTask
@@ -7,6 +9,7 @@ import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.tasks.OutputDirectory
@@ -15,11 +18,8 @@ import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.testing.Test
-import java.net.URI
-import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
-import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 abstract class GenerateAppBuildInfoTask : DefaultTask() {
@@ -123,33 +123,24 @@ abstract class PrepareOnnxRuntimeDirectMLTask : DefaultTask() {
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
 
+    @get:InputFile
+    abstract val stagingSource: RegularFileProperty
+
+    @get:Input
+    abstract val offline: Property<Boolean>
+
+    @get:Inject
+    abstract val execOperations: ExecOperations
+
     @TaskAction
     fun prepare() {
-        val output = outputDirectory.get().asFile
-        output.deleteRecursively()
-        output.mkdirs()
-        val bytes = URI(packageUrl.get()).toURL().openStream().use { it.readBytes() }
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-        if (digest != packageSha256.get()) {
-            throw GradleException("ONNX Runtime DirectML package checksum mismatch: $digest")
-        }
-        val wanted = mapOf(
-            "runtimes/win-x64/native/onnxruntime.dll" to "onnxruntime.dll",
-            "runtimes/win-x64/native/onnxruntime_providers_shared.dll" to "onnxruntime_providers_shared.dll",
-            "LICENSE" to "LICENSE-onnxruntime.txt",
-        )
-        ZipInputStream(bytes.inputStream()).use { zip ->
-            generateSequence { zip.nextEntry }.forEach { entry ->
-                wanted[entry.name]?.let { name -> output.resolve(name).writeBytes(zip.readBytes()) }
-            }
-        }
-        ZipFile(javaBindingJar.singleFile).use { jar ->
-            val jni = jar.getEntry("ai/onnxruntime/native/win-x64/onnxruntime4j_jni.dll")
-                ?: throw GradleException("ONNX Runtime Java jar has no Windows JNI library")
-            jar.getInputStream(jni).use { output.resolve("onnxruntime4j_jni.dll").writeBytes(it.readBytes()) }
-        }
-        wanted.values.forEach { name ->
-            if (!output.resolve(name).isFile) throw GradleException("ONNX Runtime package is missing $name")
+        val java = File(System.getProperty("java.home"), "bin/java" +
+            if (System.getProperty("os.name").startsWith("Windows")) ".exe" else "")
+        execOperations.exec {
+            executable = java.absolutePath
+            args(stagingSource.get().asFile, packageUrl.get(), packageSha256.get(),
+                javaBindingJar.singleFile, outputDirectory.get().asFile)
+            if (offline.get()) args("--offline")
         }
     }
 }
@@ -307,9 +298,19 @@ abstract class GenerateI18nStringsTask : DefaultTask() {
     }
 
     private fun parse(file: java.io.File): LinkedHashMap<String, Entry> {
-        val document = javax.xml.parsers.DocumentBuilderFactory.newInstance()
-            .apply { isIgnoringComments = true }
-            .newDocumentBuilder()
+        val document = javax.xml.parsers.DocumentBuilderFactory.newInstance().apply {
+            isIgnoringComments = true
+            // Translations are plain text and plurals. Never let a resource make this build
+            // resolve a document type, include another file, or open a network connection.
+            setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true)
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            setFeature("http://xml.org/sax/features/external-general-entities", false)
+            setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+            setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "")
+            setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
+            isXIncludeAware = false
+            isExpandEntityReferences = false
+        }.newDocumentBuilder()
             .parse(file)
         val entries = LinkedHashMap<String, Entry>()
         val children = document.documentElement.childNodes
@@ -453,6 +454,8 @@ val prepareOnnxRuntimeDirectML by tasks.registering(PrepareOnnxRuntimeDirectMLTa
     )
     packageSha256.set("57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681")
     javaBindingJar.from(onnxRuntimeJava)
+    stagingSource.set(rootProject.layout.projectDirectory.file("scripts/StageDirectML.java"))
+    offline.set(gradle.startParameter.isOffline)
     outputDirectory.set(layout.buildDirectory.dir("onnxruntime-directml"))
 }
 val isWindowsBuildHost = System.getProperty("os.name").lowercase().contains("windows")
@@ -623,6 +626,7 @@ kotlin {
             implementation(libs.ktor.serialization.kotlinx.json)
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.cryptography.core)
+            implementation(libs.okio)
             implementation(libs.qrcode)
             // Coroutines (used directly across viewmodels, player, repository)
             implementation(libs.kotlinx.coroutines.core)
@@ -646,6 +650,13 @@ kotlin {
             implementation(libs.kotlin.test)
             implementation(libs.kotlinx.coroutines.test)
         }
+        // The same RFC/NIST and independent envelope vectors exercise the actual provider on
+        // the JVM and in the iOS simulator (including the latter's OpenSSL EVP/BN bridge).
+        // The Web transport has no native crypto provider. Keep this suite out of commonTest.
+        val nativeTransportTest by creating { dependsOn(commonTest.get()) }
+        jvmTest.get().dependsOn(nativeTransportTest)
+        iosTest.get().dependsOn(nativeTransportTest)
+
         iosMain.dependencies {
             implementation(libs.cryptography.provider.openssl)
             implementation(libs.ktor.client.darwin)
@@ -690,6 +701,8 @@ kotlin {
         }
         jvmTest.dependencies {
             implementation(libs.ktor.client.mock)
+            // Native Skiko for offscreen Compose scene interaction tests.
+            runtimeOnly(compose.desktop.currentOs)
         }
         named("androidHostTest") {
             dependencies {
@@ -769,6 +782,13 @@ tasks.named<ProcessResources>("wasmJsProcessResources") {
 }
 
 tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
+    // NoHardcodedCopyTest walks these production Kotlin trees even when the change does not
+    // contribute to a JVM compilation. Its result must not come from an older source snapshot.
+    inputs.files(
+        fileTree("src") { include("*Main/**/*.kt") },
+        rootProject.fileTree("androidApp/src/main") { include("**/*.kt") },
+        rootProject.fileTree("desktopApp/src/main") { include("**/*.kt") },
+    ).withPropertyName("copyAuditSources").withPathSensitivity(PathSensitivity.RELATIVE)
     // AndroidLaunchBackgroundTest compares the Android app's launch colours with the scheme.
     // Declared here, or a change to those files alone would leave this task up to date.
     inputs.files(

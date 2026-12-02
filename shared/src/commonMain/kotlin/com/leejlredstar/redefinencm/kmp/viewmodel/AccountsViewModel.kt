@@ -13,10 +13,13 @@ import com.leejlredstar.redefinencm.kmp.data.provider.ProviderRegistrations
 import com.leejlredstar.redefinencm.kmp.i18n.I18n
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
+import com.leejlredstar.redefinencm.kmp.util.settingsCommits
 import com.leejlredstar.redefinencm.kmp.util.SettingKeys
 import com.leejlredstar.redefinencm.kmp.util.getBooleanAsync
 import com.leejlredstar.redefinencm.kmp.util.getStringAsync
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,7 +31,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
-import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import com.leejlredstar.redefinencm.kmp.data.auth.SettingsCredentialSlot
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -80,6 +86,13 @@ class AccountsViewModel(
     private val configs = MutableStateFlow<Map<MusicProviderId, Config>>(emptyMap())
     private val checks = MutableStateFlow<Map<MusicProviderId, ServerCheckResult>>(emptyMap())
     private val checking = MutableStateFlow<Set<MusicProviderId>>(emptySet())
+    private val serverCheckJobs = mutableMapOf<MusicProviderId, kotlinx.coroutines.Job>()
+
+    private fun cancelServerCheck(provider: MusicProviderId) {
+        serverCheckJobs.remove(provider)?.cancel()
+        checks.update { it - provider }
+        checking.update { it - provider }
+    }
 
     // Kept as stored (blank while the account keeps the default), so the default name follows a
     // language switch instead of staying in the language it was first read in.
@@ -107,15 +120,20 @@ class AccountsViewModel(
     /** The settings page's line under "账号与平台". */
     val summary: StateFlow<String>
 
-    init {
-        val signIns: List<Flow<Pair<String, AccountIdentity?>>> = registrations.all.map { registration ->
-            val credential = registration.credentialSlot.credentialUpdates()
-                .shareIn(scope, SharingStarted.Eagerly, replay = 1)
-            combine(
-                credential,
-                registration.identity.identities(credential).onStart { emit(null) },
-            ) { stored, identity -> stored to identity }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private fun observeSignIns(): List<Flow<Triple<Config?, String, AccountIdentity?>>> = registrations.all.map { registration ->
+        combine(registration.credentialSlot.credentialUpdates(), configs.map { it[registration.id] }.distinctUntilChanged()) { stored, config ->
+            config to stored
+        }.flatMapLatest { (config, stored) ->
+            val identities = if (config?.enabled == true && registration.holdsAccount(stored)) {
+                registration.identity.identities(flowOf(stored)).onStart { emit(null) }
+            } else flowOf(null)
+            identities.map { Triple(config, stored, it) }
         }
+    }
+
+    init {
+        val signIns = observeSignIns()
         accounts = combine(
             combine(signIns) { it.toList() },
             configs,
@@ -123,7 +141,7 @@ class AccountsViewModel(
             checking,
         ) { credentials, configs, checks, checking ->
             registrations.all.mapIndexed { index, registration ->
-                val (credential, identity) = credentials[index]
+                val (identityConfig, credential, identity) = credentials[index]
                 val config = configs[registration.id]
                 val signedIn = registration.holdsAccount(credential)
                 ProviderAccount(
@@ -132,7 +150,7 @@ class AccountsViewModel(
                     server = config?.server ?: registration.descriptor.server?.default,
                     credential = credential,
                     signedIn = signedIn,
-                    identity = identity.takeIf { signedIn },
+                    identity = identity.takeIf { signedIn && config?.enabled == true && identityConfig == config },
                     serverCheck = checks[registration.id],
                     checkingServer = registration.id in checking,
                 )
@@ -162,23 +180,33 @@ class AccountsViewModel(
      */
     fun reload() {
         scope.launch {
-            settings.awaitLoaded()
-            configs.value = registrations.all.associate { registration ->
-                registration.id to Config(
-                    enabled = registration.isEnabled(settings),
-                    server = registration.descriptor.server?.let { settings.getStringAsync(it.key, it.default) },
-                )
+            try {
+                reloadFromSettings()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                _message.value = strings.settingsLoadFailed
             }
-            storedLocalName.value = localAccount.storedName()
-            localAccount.reload()
-            _aggregationMode.value = LibraryAggregationMode.fromWireValueOrDefault(
-                settings.getStringAsync(SettingKeys.LIBRARY_AGGREGATION_MODE, ""),
-            )
-            _mergeSameSongs.value = settings.getBooleanAsync(
-                SettingKeys.MERGE_SAME_SONGS,
-                SettingKeys.MERGE_SAME_SONGS_DEFAULT,
+        }
+    }
+
+    internal suspend fun reloadFromSettings() {
+        settings.awaitLoaded()
+        configs.value = registrations.all.associate { registration ->
+            registration.id to Config(
+                enabled = registration.isEnabled(settings),
+                server = registration.descriptor.server?.let { settings.getStringAsync(it.key, it.default) },
             )
         }
+        storedLocalName.value = localAccount.storedName()
+        localAccount.reload()
+        _aggregationMode.value = LibraryAggregationMode.fromWireValueOrDefault(
+            settings.getStringAsync(SettingKeys.LIBRARY_AGGREGATION_MODE, ""),
+        )
+        _mergeSameSongs.value = settings.getBooleanAsync(
+            SettingKeys.MERGE_SAME_SONGS,
+            SettingKeys.MERGE_SAME_SONGS_DEFAULT,
+        )
     }
 
     fun consumeMessage() {
@@ -186,24 +214,28 @@ class AccountsViewModel(
     }
 
     fun setEnabled(provider: MusicProviderId, enabled: Boolean) {
-        val setting = registrations[provider]?.descriptor?.enabledSetting ?: return
+        val registration = registrations[provider] ?: return
+        val setting = registration.descriptor.enabledSetting ?: return
+        val slot = registration.credentialSlot as? SettingsCredentialSlot ?: return
         persist(
-            write = { settings.setBoolean(setting.key, enabled) },
+            write = { slot.setEnabled(setting.key, setting.default, enabled).getOrThrow() },
             onPersisted = { updateConfig(provider) { it.copy(enabled = enabled) } },
         )
     }
 
     fun saveServer(provider: MusicProviderId, raw: String) {
-        val setting = registrations[provider]?.descriptor?.server ?: return
+        val registration = registrations[provider] ?: return
+        val setting = registration.descriptor.server ?: return
+        val slot = registration.credentialSlot as? SettingsCredentialSlot ?: return
         val address = runCatching { setting.normalize(raw) }.getOrElse {
             _message.value = strings.serverAddressInvalid
             return
         }
         persist(
-            write = { settings.setString(setting.key, address) },
+            write = { slot.saveServer(setting.key, setting.default, address).getOrThrow() },
             onPersisted = {
                 updateConfig(provider) { it.copy(server = address) }
-                checks.update { it - provider }
+                cancelServerCheck(provider)
                 _message.value = strings.serverSavedAppliesWhen(setting.appliesWhen)
             },
         )
@@ -213,13 +245,14 @@ class AccountsViewModel(
     fun checkServer(provider: MusicProviderId, raw: String) {
         val setting = registrations[provider]?.descriptor?.server ?: return
         val check = setting.check ?: return
+        cancelServerCheck(provider)
         val address = runCatching { setting.normalize(raw) }.getOrElse {
             checks.update { it + (provider to ServerCheckResult(false, strings.serverAddressInvalid)) }
             return
         }
         checking.update { it + provider }
         checks.update { it - provider }
-        scope.launch {
+        serverCheckJobs[provider] = scope.launch {
             val result = try {
                 check(address)
             } catch (cancelled: CancellationException) {
@@ -227,6 +260,7 @@ class AccountsViewModel(
             } catch (_: Exception) {
                 ServerCheckResult(false, strings.serverAddressUnreachable)
             }
+            currentCoroutineContext().ensureActive()
             checks.update { it + (provider to result) }
             checking.update { it - provider }
         }
@@ -277,7 +311,7 @@ class AccountsViewModel(
     }
 
     fun renameLocal(name: String) {
-        scope.launch {
+        settingsCommits.submit {
             localAccount.rename(name)
                 .onSuccess {
                     storedLocalName.value = localAccount.storedName()
@@ -289,9 +323,9 @@ class AccountsViewModel(
 
     /** Switches the local account on or off; its playlists and favourites are kept either way. */
     fun setLocalEnabled(enabled: Boolean) {
-        scope.launch {
+        settingsCommits.submit {
             localAccount.setEnabled(enabled)
-                .onFailure { failure -> _message.value = failure.message ?: strings.settingSaveFailed }
+                .onFailure { failure -> _message.value = strings.settingSaveFailed }
         }
     }
 
@@ -321,8 +355,8 @@ class AccountsViewModel(
     }
 
     /** Writes, flushes, and on failure re-reads what is stored. */
-    private fun persist(write: () -> Unit, onPersisted: () -> Unit) {
-        scope.launch {
+    private fun persist(write: suspend () -> Unit, onPersisted: () -> Unit) {
+        settingsCommits.submit {
             try {
                 settings.awaitLoaded()
                 write()
@@ -332,7 +366,7 @@ class AccountsViewModel(
                 throw cancelled
             } catch (failure: Exception) {
                 reload()
-                _message.value = failure.message ?: strings.settingSaveFailed
+                _message.value = strings.settingSaveFailed
             }
         }
     }

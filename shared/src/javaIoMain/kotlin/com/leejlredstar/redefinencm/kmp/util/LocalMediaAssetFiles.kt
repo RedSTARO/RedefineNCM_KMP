@@ -41,7 +41,31 @@ private fun localMediaAssetDirectoryEntries(directory: File, label: String): Lis
     if (!directory.exists()) return emptyList()
     check(directory.isDirectory) { strings.assetDirectoryNotFolder(label, directory) }
     return checkNotNull(directory.listFiles()) { strings.assetDirectoryReadFailed(label, directory) }
-        .filter(File::isFile)
+        .filter(::isRegularLocalMediaAssetFile)
+}
+
+/** java.io equivalent of a no-follow regular-file check, including on Android API 24. */
+internal fun isRegularLocalMediaAssetFile(file: File): Boolean =
+    file.isFile && file.canonicalFile == File(file.parentFile?.canonicalFile, file.name)
+
+/**
+ * Recover a parked sidecar when no final entry exists. Never overwrite a newly published
+ * sidecar (or an unrelated directory/link). If rollback itself failed, this is retried by a
+ * subsequent read or write. Ambiguous older backups are retained rather than discarded.
+ */
+internal fun recoverLocalMediaAssetBackups(directory: File, label: String, move: (File, File) -> Unit) {
+    val backups = localMediaAssetDirectoryEntries(directory, label)
+        .filter { it.name.endsWith(".asset-backup") }
+        .mapNotNull { backup -> localMediaAssetTransactionTarget(backup.name)?.let { it to backup } }
+        .groupBy({ it.first }, { it.second })
+    if (backups.isEmpty()) return
+    val existing = checkNotNull(directory.list()) { strings.assetDirectoryReadFailed(label, directory) }.toSet()
+    backups.forEach { (name, candidates) ->
+        if (name !in existing) {
+            val latest = candidates.maxWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
+            move(latest, File(directory, name))
+        }
+    }
 }
 
 /**
@@ -102,17 +126,25 @@ internal fun replaceLocalMediaAssetFiles(
     replacements: List<LocalMediaAssetWrite>,
     displaced: List<File>,
     move: (File, File) -> Unit,
+    canPublish: () -> Boolean = { true },
 ) {
     val staged = mutableListOf<Pair<File, File>>()
     val backups = mutableListOf<Pair<File, File>>()
+    val originalEntries = displaced.toSet()
+    val occupiedNames = checkNotNull(directory.list()) { strings.assetDirectoryReadFailed(strings.downloadFolder, directory) }.toSet()
     val published = mutableListOf<File>()
     try {
         replacements.forEach { replacement ->
             val target = File(directory, replacement.fileName)
+            check(target.name !in occupiedNames || (target in originalEntries && isRegularLocalMediaAssetFile(target))) {
+                strings.downloadNameTaken(target.name)
+            }
             val temporary = temporaryLocalMediaAssetFile(directory, replacement.fileName)
+            check(temporary.createNewFile()) { strings.assetFileCreateFailed(temporary.name) }
             staged += temporary to target
             writeLocalMediaAssetAndSync(temporary, replacement.bytes)
         }
+        requireLyricPublishAllowed(canPublish)
         displaced.forEach { original ->
             // Beside the original, not in [directory]: a rename across directories is not
             // guaranteed to be atomic, and on Android the two can be on different volumes.
@@ -121,6 +153,7 @@ internal fun replaceLocalMediaAssetFiles(
             backups += backup to original
         }
         staged.forEach { (temporary, target) ->
+            requireLyricPublishAllowed(canPublish)
             move(temporary, target)
             published += target
         }

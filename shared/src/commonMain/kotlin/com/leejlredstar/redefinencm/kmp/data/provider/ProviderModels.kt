@@ -171,6 +171,8 @@ sealed interface StreamResolution {
  * a single item on a single provider, where a null (or, for streams, a [StreamResolution.Failed]
  * with its reason) is the whole answer.
  */
+data class ProviderSearchPage(val tracks: List<ProviderTrack>, val nextOffset: Int?)
+
 interface MusicProvider {
     val id: MusicProviderId
 
@@ -193,6 +195,11 @@ interface MusicProvider {
         limit: Int = DefaultSearchLimit,
         offset: Int = 0,
     ): List<ProviderTrack>
+
+    suspend fun searchPage(keyword: String, limit: Int, offset: Int): ProviderSearchPage {
+        val tracks = search(keyword, limit, offset)
+        return ProviderSearchPage(tracks, (offset + tracks.size).takeIf { tracks.size >= limit })
+    }
 
     suspend fun playlistDetail(id: ProviderItemId): ProviderPlaylist?
 

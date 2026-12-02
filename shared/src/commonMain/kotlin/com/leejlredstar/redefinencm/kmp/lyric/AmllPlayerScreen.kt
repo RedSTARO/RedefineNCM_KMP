@@ -11,6 +11,6 @@ import com.leejlredstar.redefinencm.kmp.ui.amll.NativeAmllScreen
  * WKWebView, all driving one bundled `player.html`) and no persisted preference to honour.
  */
 @Composable
-fun AmllPlayerScreen(onBack: () -> Unit) {
-    NativeAmllScreen(onBack = onBack)
+fun AmllPlayerScreen(onBack: () -> Unit, isActive: Boolean = true) {
+    NativeAmllScreen(onBack = onBack, isActive = isActive)
 }

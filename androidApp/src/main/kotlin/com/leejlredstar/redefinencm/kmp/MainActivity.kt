@@ -23,6 +23,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.leejlredstar.redefinencm.kmp.download.DownloadNotificationIntents
 import com.leejlredstar.redefinencm.kmp.download.SongDownloadManager
 import com.leejlredstar.redefinencm.kmp.notification.NowPlayingNotificationIntents
+import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestoreState
 import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestorer
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import com.leejlredstar.redefinencm.kmp.util.requiresLegacyDownloadWritePermission
@@ -32,9 +33,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlin.coroutines.cancellation.CancellationException
 import org.koin.android.ext.android.get
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackLoadFailure
 import com.leejlredstar.redefinencm.kmp.ui.component.SettingsLoadFailure
 import com.leejlredstar.redefinencm.kmp.ui.component.StartupPermissionRationale
 
@@ -65,6 +69,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private var startupJob: Job? = null
+    private var startupComplete = false
     private val microphoneWindowActive = MutableStateFlow(false)
 
     /**
@@ -88,18 +93,18 @@ class MainActivity : ComponentActivity() {
         outState.putBoolean(KEY_LAUNCH_NAVIGATION_HANDLED, launchNavigationHandled)
     }
 
-    private fun startUp() {
-        if (startupJob?.isActive == true) return
+    private fun startUp(retryPlayback: Boolean = false) {
+        if (startupComplete || startupJob?.isActive == true) return
         startupJob = lifecycleScope.launch {
-            val settings = get<PlatformSettings>()
-            try {
-                settings.awaitLoaded()
+            val settings = try {
+                get<PlatformSettings>().also { it.awaitLoaded() }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 // Nothing below may start on defaults; the screen offers to read them again.
                 System.err.println("Settings could not be read at startup: ${failure.message}")
-                setContent { SettingsLoadFailure(onRetry = ::startUp) }
+                // The process-wide restorer may also have seen the failed settings read.
+                setContent { SettingsLoadFailure(onRetry = { startUp(retryPlayback = true) }) }
                 return@launch
             }
             // API 24-30 cannot persist a system-splash override. Match the activity background
@@ -110,7 +115,18 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.System -> resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
             }
             window.setBackgroundDrawable(ColorDrawable(androidLaunchBackgroundColor(dark)))
-            get<PlayerStatusRestorer>().awaitRestored()
+            val restored = try {
+                get<PlayerStatusRestorer>().awaitRestored(retryFailed = retryPlayback) is PlayerStatusRestoreState.Restored
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                System.err.println("Playback startup failed: ${failure::class.simpleName}")
+                false
+            }
+            if (!restored) {
+                setContent { PlaybackLoadFailure(onRetry = { startUp(retryPlayback = true) }) }
+                return@launch
+            }
 
             // 服务、播放器和 UI 都只能在 DataStore 初始快照就绪后创建；否则同步 getter
             // 会合法地返回默认值，并把错误的音量/服务器配置固化进进程级单例。控制器也
@@ -125,6 +141,8 @@ class MainActivity : ComponentActivity() {
                 ),
             ).buildAsync()
 
+            startupComplete = true
+            if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) syncDownloadsOnResume()
             requestRuntimePermissions()
             if (!launchNavigationHandled) {
                 handleNavigationIntent(intent)
@@ -132,6 +150,13 @@ class MainActivity : ComponentActivity() {
             }
             setContent {
                 AndroidWindowAwareApp(this@MainActivity, microphoneWindowActive)
+                LaunchedEffect(Unit) {
+                    // A fully drawn report means successful startup content, not the splash or
+                    // retry screen. Wait for a frame after the content was applied.
+                    withFrameNanos { }
+                    withFrameNanos { }
+                    reportFullyDrawn()
+                }
                 val pending = pendingPermissions
                 if (pending.isNotEmpty()) {
                     StartupPermissionRationale(
@@ -166,14 +191,21 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) microphoneWindowActive.value = hasWindowFocus()
+        if (startupComplete) syncDownloadsOnResume()
+    }
+
+    private fun syncDownloadsOnResume() {
         lifecycleScope.launch {
-            runCatching {
-                get<PlatformSettings>().awaitLoaded()
+            try {
                 val downloads = get<SongDownloadManager>()
                 downloads.syncWithLocalLibrary()
                 // Downloads queued while the app was in the background could not start the
                 // foreground service then; in front again, they can.
                 downloads.resumeQueuedWork()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                System.err.println("Could not resume downloads: ${failure::class.simpleName}")
             }
         }
     }
@@ -181,9 +213,9 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         microphoneWindowActive.value = false
         // 与原版 MainActivity.onPause 一致：离开前台时保存播放状态（队列/索引/进度/随机）
-        lifecycleScope.launch {
-            val settings = get<PlatformSettings>()
+        if (startupComplete) lifecycleScope.launch {
             runCatching {
+                val settings = get<PlatformSettings>()
                 // Unread settings have nothing to flush, and the player was never restored.
                 settings.awaitLoaded()
                 settings.flush()
@@ -204,7 +236,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleNavigationIntent(intent)
+        if (startupComplete) handleNavigationIntent(intent) else launchNavigationHandled = false
     }
 
     private fun requestRuntimePermissions() {

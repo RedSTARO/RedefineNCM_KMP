@@ -6,6 +6,7 @@ import com.leejlredstar.redefinencm.kmp.i18n.uiText
 import com.leejlredstar.redefinencm.kmp.util.getStringAsync
 import com.leejlredstar.redefinencm.kmp.util.getBooleanAsync
 import com.leejlredstar.redefinencm.kmp.data.Repository
+import com.leejlredstar.redefinencm.kmp.data.NcmAccountRequest
 import com.leejlredstar.redefinencm.kmp.data.SongWikiSummary
 import com.leejlredstar.redefinencm.kmp.data.api.dto.CommentMusic
 import com.leejlredstar.redefinencm.kmp.data.api.dto.CommentMusicComments
@@ -41,6 +42,14 @@ import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import com.leejlredstar.redefinencm.kmp.util.SettingKeys
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+
+internal data class LyricPlaybackClock(
+    val mediaId: String? = null,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val advancing: Boolean = false,
+    val seekGeneration: Long = 0L,
+)
 
 sealed interface LyricUiState {
     data object Idle : LyricUiState
@@ -201,6 +210,7 @@ class NowPlayingViewModel(
     private val providers: MusicProviderRegistry,
     private val localLibrary: LocalLibraryStore,
     private val localAccount: LocalAccount,
+    private val lyricSourceModeGate: LyricSourceModeGate,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -250,29 +260,25 @@ class NowPlayingViewModel(
      * and the queue order is the one thing a switch must not change. Not when no other provider
      * is switched on either: the search would have nowhere to look.
      */
-    suspend fun canOfferSourceSwitch(failure: StreamFailure): Boolean =
-        !player.queueSnapshot.value.shuffleEnabled &&
-            providers.hasAvailableOtherThan(failure.provider)
+    internal suspend fun sourceSwitchAction(failure: StreamFailure): (() -> Unit)? {
+        val occurrence = player.currentQueueOccurrence()?.takeIf { it.media.id == failure.mediaId }
+            ?: return null
+        if (!providers.hasAvailableOtherThan(failure.provider) || !isCurrentSwitch(occurrence, failure)) return null
+        return { switchSource(occurrence, failure) }
+    }
 
-    /**
-     * Plays the same song from another provider in place of the current track, which just failed.
-     *
-     * Only ever run from the snackbar's "换源": the app never switches on its own, because the
-     * match is by title, first artist and length rather than by id. The match is the strict one the
-     * merged search rows use. The replacement is an ordinary queue item of its provider: a NetEase
-     * replacement is reported to NetEase like any NetEase track (AGENTS.md D6, 2026-09-23).
-     */
-    fun switchSourceForCurrent() {
-        val media = player.currentMedia.value ?: return
-        val failure = playbackFailure.value?.takeIf { it.mediaId == media.id } ?: return
-        if (player.queueSnapshot.value.shuffleEnabled) {
-            sourceSwitchMessage.value = strings.sourceSwitchShuffleBlocked
-            return
-        }
+    private fun isCurrentSwitch(occurrence: QueueOccurrence, failure: StreamFailure): Boolean =
+        occurrence.matches(player.queueSnapshot.value, player.playbackOccurrence.value) &&
+            providers.streamFailures.value?.sequence == failure.sequence
+
+    private fun switchSource(occurrence: QueueOccurrence, failure: StreamFailure) {
+        if (!isCurrentSwitch(occurrence, failure)) return
+        val media = occurrence.media
         scope.launch {
             val search = withContext(Dispatchers.Default) {
                 findSameSongElsewhere(media, excluding = failure.provider)
             }
+            if (!isCurrentSwitch(occurrence, failure)) return@launch
             val alternate = when (search) {
                 is SameSongSearch.Found -> search.track
                 SameSongSearch.NoOtherProvider -> {
@@ -289,9 +295,7 @@ class NowPlayingViewModel(
                 }
             }
             val snapshot = player.queueSnapshot.value
-            val index = snapshot.currentIndex
-            // The queue moved on while the search ran; replacing now would hit another track.
-            if (snapshot.shuffleEnabled || snapshot.items.getOrNull(index)?.id != media.id) return@launch
+            val index = occurrence.playIndex
             val replacement = alternate.toPlayerMediaInfo(sourceId = media.sourceId)
             player.setQueue(snapshot.items.toMutableList().also { it[index] = replacement }, index)
             sourceSwitchMessage.value = strings.sourceSwitched(alternate.provider.displayName, media.title)
@@ -351,6 +355,19 @@ class NowPlayingViewModel(
     val queueSnapshot: StateFlow<PlayerQueueSnapshot> = _queueSnapshot.asStateFlow()
 
     // ── Lyrics ──
+    internal val lyricClock = merge(
+        player.currentMedia, player.position, player.duration, player.isPlaying, player.state,
+        player.positionDiscontinuity,
+    ).conflate().map { readLyricClock() }.distinctUntilChanged()
+
+    internal fun readLyricClock(): LyricPlaybackClock = LyricPlaybackClock(
+        mediaId = player.currentMedia.value?.id,
+        positionMs = player.position.value,
+        durationMs = player.duration.value,
+        advancing = player.isPlaying.value && player.state.value == PlayerState.PLAYING,
+        seekGeneration = player.positionDiscontinuity.value,
+    )
+
     val lyricIndex = MutableStateFlow(0)
     val lyricMap = MutableStateFlow<LinkedHashMap<Long?, String?>>(linkedMapOf())
     val rawLyric = MutableStateFlow("") // raw LRC text for external lyric renderers
@@ -362,7 +379,6 @@ class NowPlayingViewModel(
     val untimedLyricLines = MutableStateFlow<List<String>>(emptyList())
     val activeLyricSource = MutableStateFlow<LyricSource?>(null)
     val activeLyricEndpoint = MutableStateFlow("")
-    private val lyricSourceModeGate = LyricSourceModeGate()
     val lyricSourceMode: StateFlow<LyricSourceMode> = lyricSourceModeGate.mode
     val showTranslatedLyric = MutableStateFlow(false)
     val showRomanLyric = MutableStateFlow(false)
@@ -596,6 +612,7 @@ class NowPlayingViewModel(
                     lyricSurface.clearFocus()
                 } else {
                     lyricSurface.updateLyric(
+                        trackId = media.id,
                         title = media.title,
                         artist = media.artist,
                         currentLyric = payload.currentLyric,
@@ -612,9 +629,9 @@ class NowPlayingViewModel(
 
     private fun initFavoriteSync() {
         scope.launch {
-            combine(player.currentMedia, mainViewModel.uid) { media, uid -> media?.id to uid }
+            combine(player.currentMedia, mainViewModel.accountBinding) { media, account -> media?.id to account }
                 .distinctUntilChanged()
-                .collectLatest { (mediaId, uid) ->
+                .collectLatest { (mediaId, account) ->
                     favoriteActionJob?.cancel()
                     val requestGeneration = ++favoriteStatusGeneration
                     // A provider without the account's own likes keeps its heart in the local
@@ -640,19 +657,21 @@ class NowPlayingViewModel(
                     }
                     val songId = neteaseSongId(mediaId)
                         ?.takeIf { supports(mediaId, ProviderCapability.LIKE) }
-                    if (songId == null || uid <= 0) {
+                    if (songId == null || account == null || !mainViewModel.isAccountCurrent(account)) {
                         favoriteUiState.value = FavoriteUiState()
                         return@collectLatest
                     }
 
                     favoriteUiState.value = FavoriteUiState(mediaId = mediaId)
                     val isLiked = withContext(Dispatchers.Default) {
-                        repo.isSongLiked(songId)
+                        repo.isSongLiked(songId, account.cookie) {
+                            mainViewModel.isAccountCurrent(account) && player.currentMedia.value?.id == mediaId
+                        }
                     }
                     if (
                         requestGeneration == favoriteStatusGeneration &&
                         player.currentMedia.value?.id == mediaId &&
-                        mainViewModel.uid.value == uid
+                        mainViewModel.isAccountCurrent(account)
                     ) {
                         favoriteUiState.value = FavoriteUiState(
                             mediaId = mediaId,
@@ -682,12 +701,7 @@ class NowPlayingViewModel(
         scope.launch {
             try {
                 settings.awaitLoaded()
-                val storedMode = LyricSourceMode.fromStoredWireValue(
-                    settings.getStringAsync(
-                        SettingKeys.LYRIC_SOURCE_MODE,
-                        LyricSourceMode.DEFAULT.wireValue,
-                    ),
-                )
+                lyricSourceModeGate.initialize(settings)
                 val showTranslation = settings.getBooleanAsync(
                     SettingKeys.SHOW_TRANSLATED_LYRIC,
                     SettingKeys.SHOW_TRANSLATED_LYRIC_DEFAULT,
@@ -698,7 +712,6 @@ class NowPlayingViewModel(
                 )
                 showTranslatedLyric.value = showTranslation
                 showRomanLyric.value = showRoman
-                lyricSourceModeGate.completeInitialLoad(storedMode)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
@@ -1264,8 +1277,8 @@ class NowPlayingViewModel(
             }
             return
         }
-        val uid = mainViewModel.uid.value
-        if (uid <= 0) {
+        val account = mainViewModel.accountBinding.value
+        if (account == null || !mainViewModel.isAccountCurrent(account)) {
             // The heart is enabled for any provider with account likes, signed in or not; say why
             // the tap did nothing. While the startup account lookup runs, uid is 0 for a moment.
             favoriteNotSignedInMessage(
@@ -1282,8 +1295,11 @@ class NowPlayingViewModel(
         if (favoriteActionJob?.isActive == true) return
 
         favoriteActionJob = scope.launch {
-            val liked = withContext(Dispatchers.Default) { repo.like(songId) } != null
-            val stillCurrent = player.currentMedia.value?.id == mediaId && mainViewModel.uid.value == uid
+            val request = NcmAccountRequest(account) {
+                player.currentMedia.value?.id == mediaId && mainViewModel.isAccountCurrent(account)
+            }
+            val liked = withContext(Dispatchers.Default) { repo.like(songId, request) } != null
+            val stillCurrent = request.isCurrent()
             if (liked && stillCurrent) {
                 favoriteStatusGeneration += 1
                 favoriteUiState.value = FavoriteUiState(

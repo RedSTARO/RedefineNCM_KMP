@@ -12,6 +12,8 @@ object SettingKeys {
     // them buys nothing that adding provider-suffixed keys alongside does not.
     const val COOKIE = "cookie"
     const val SERVER = "server"
+    /** Browser-only marker binding a cookie fingerprint to the API server that issued it. */
+    internal const val WEB_NCM_COOKIE_ORIGIN = "webNcmCookieOrigin"
 
     // ── QQ Music ──
     // QQ Music has no public API, so it needs a self-hosted backend the same way NetEase does:
@@ -45,6 +47,7 @@ object SettingKeys {
     const val LOCAL_ACCOUNT_ENABLED_DEFAULT = true
     const val UID = "uid"
     const val UID_COOKIE_FINGERPRINT = "uidCookieFingerprint"
+    const val UID_CREDENTIAL_KEY = "uidCredentialKey"
     /**
      * The pre-network-aware online quality. It is read as the fallback for both Wi-Fi and mobile
      * data so an existing install keeps the quality it already played. New writes go to the two

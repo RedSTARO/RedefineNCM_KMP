@@ -62,6 +62,7 @@ object AndroidLyricNotification : OptionalLyricSurface {
         isPlaying: Boolean,
         positionMs: Long,
         durationMs: Long,
+        trackId: String?,
     ) {
         val payload = lyricPayloadOf(
             title = title,

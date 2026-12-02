@@ -31,6 +31,10 @@ data class LocalMediaAssetSnapshot(
     val artworkFileName: String? = null,
 )
 
+internal fun requireLyricPublishAllowed(canPublish: () -> Boolean) {
+    check(canPublish()) { "Lyric source permission was revoked" }
+}
+
 /**
  * Stores durable lyrics and artwork associated with downloaded audio.
  *
@@ -40,11 +44,12 @@ data class LocalMediaAssetSnapshot(
  * beside the audio where their platform storage contract permits it.
  */
 expect object LocalMediaAssetStorage {
-    suspend fun replaceLyrics(songId: Long, files: List<LocalTextMediaAsset>)
+    suspend fun replaceLyrics(songId: Long, files: List<LocalTextMediaAsset>, canPublish: () -> Boolean = { true })
 
     suspend fun readLyrics(
         songId: Long,
         fileNames: Set<String>,
+        canRead: () -> Boolean = { true },
     ): List<LocalTextMediaAsset>
 
     suspend fun replaceArtwork(
@@ -145,11 +150,19 @@ internal fun isLocalMediaAssetTransactionFileName(songId: Long, fileName: String
     if (songId <= 0L || fileName != fileName.substringAfterLast('/').substringAfterLast('\\')) {
         return false
     }
-    val lyricPrefix = ".$songId$LYRIC_SIDECAR_MARKER"
-    val artworkPrefix = ".$songId.cover."
-    return (fileName.startsWith(lyricPrefix) || fileName.startsWith(artworkPrefix)) &&
-        fileName.length <= 256 &&
-        (fileName.endsWith(".asset-pending") || fileName.endsWith(".asset-backup"))
+    val target = localMediaAssetTransactionTarget(fileName) ?: return false
+    return isLocalLyricSidecarFileName(songId, target) || isLocalArtworkSidecarFileName(songId, target)
+}
+
+internal fun localMediaAssetTransactionTarget(fileName: String): String? {
+    if (!fileName.startsWith('.') || fileName.length > 256) return null
+    val suffix = fileName.substringAfterLast('.')
+    if (suffix != "asset-pending" && suffix != "asset-backup") return null
+    val beforeSuffix = fileName.substringBeforeLast('.')
+    if (!LOCAL_ASSET_TRANSACTION_ID.matches(beforeSuffix.substringAfterLast('.'))) return null
+    val target = beforeSuffix.substringBeforeLast('.').drop(1)
+    val songId = leadingLocalMediaSongId(target) ?: return null
+    return target.takeIf { isLocalLyricSidecarFileName(songId, it) || isLocalArtworkSidecarFileName(songId, it) }
 }
 
 internal fun localArtworkFileName(songId: Long, extension: String): String =
@@ -207,3 +220,4 @@ internal fun leadingLocalMediaSongId(fileName: String): Long? {
 
 private val LOCAL_LYRIC_SUFFIXES = LyricSidecar.entries.map { it.suffix }.toSet()
 private val LOCAL_ARTWORK_EXTENSION = Regex("[A-Za-z0-9]+")
+private val LOCAL_ASSET_TRANSACTION_ID = Regex("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")

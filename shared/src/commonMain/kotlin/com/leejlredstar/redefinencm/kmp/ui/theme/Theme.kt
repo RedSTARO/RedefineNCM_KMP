@@ -4,6 +4,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
@@ -87,18 +88,12 @@ fun RedefineNCMTheme(
         ThemeMode.Dark -> true
     }
     val dynamicScheme = if (useDynamicColor) rememberDynamicColorScheme(dark) else null
-    val seed by ArtworkTheme.seed.collectAsState()
-    // Every surface that tints itself from a cover animates; the scheme has to travel with them
-    // or the chrome, the switches and the dialogs hard-cut while the pages cross-fade.
     val reducedMotion = rememberReducedMotionEnabled()
     val motionScheme = remember { MotionScheme.expressive() }
-    val animatedSeed by animateColorAsState(
-        targetValue = seed ?: NeutralSchemeSeed,
-        animationSpec = if (reducedMotion) snap() else motionScheme.defaultEffectsSpec(),
-        label = "artworkSchemeSeed",
-    )
-    val artworkScheme = remember(animatedSeed, seed == null, dark) {
-        artworkColorScheme(seed = animatedSeed.takeIf { seed != null }, dark = dark)
+    // Use a lazy branch: wallpaper mode must not subscribe to the artwork seed or start its
+    // animations. An unavailable platform scheme still falls back to the artwork theme.
+    val scheme = resolveAppColorScheme(dynamicScheme) {
+        rememberAnimatedArtworkScheme(dark, reducedMotion, motionScheme)
     }
     val fontFamily = LocalPreloadedFontFamily.current ?: FontFamily.Default
     val language = I18n.language
@@ -107,11 +102,28 @@ fun RedefineNCMTheme(
     }
     CompositionLocalProvider(LocalReducedMotion provides reducedMotion) {
         MaterialExpressiveTheme(
-            colorScheme = dynamicScheme ?: artworkScheme,
+            colorScheme = scheme,
             motionScheme = motionScheme,
             shapes = ExpressiveShapes,
             typography = typography,
             content = content,
         )
+    }
+}
+
+internal inline fun resolveAppColorScheme(dynamicScheme: ColorScheme?, artwork: () -> ColorScheme): ColorScheme =
+    dynamicScheme ?: artwork()
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun rememberAnimatedArtworkScheme(dark: Boolean, reducedMotion: Boolean, motionScheme: MotionScheme): ColorScheme {
+    val seed by ArtworkTheme.seed.collectAsState()
+    val animatedSeed by animateColorAsState(
+        targetValue = seed ?: NeutralSchemeSeed,
+        animationSpec = if (reducedMotion) snap() else motionScheme.defaultEffectsSpec(),
+        label = "artworkSchemeSeed",
+    )
+    return remember(animatedSeed, seed == null, dark) {
+        artworkColorScheme(seed = animatedSeed.takeIf { seed != null }, dark = dark)
     }
 }

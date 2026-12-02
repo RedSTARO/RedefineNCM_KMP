@@ -13,23 +13,27 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.leejlredstar.amll.compose.AmllLyricAccessibilityLabels
 import com.leejlredstar.amll.compose.AmllLyricDocument
 import com.leejlredstar.amll.compose.AmllLyricViewport
 import com.leejlredstar.amll.compose.AmllLyricVisualParameters
+import com.leejlredstar.redefinencm.kmp.i18n.AppStrings
 import com.leejlredstar.redefinencm.kmp.i18n.strings
-import com.leejlredstar.redefinencm.kmp.player.PlayerState
 import com.leejlredstar.redefinencm.kmp.ui.theme.ContentAccentPalette
+import com.leejlredstar.redefinencm.kmp.viewmodel.LyricPlaybackClock
 import com.leejlredstar.redefinencm.kmp.viewmodel.NowPlayingViewModel
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
 
 /** The same renderer and playback clock for the full-lyric page and the inline pane. */
 @Composable
@@ -42,70 +46,64 @@ internal fun PlaybackAmllViewport(
     modifier: Modifier = Modifier,
     onInteraction: () -> Unit = {},
 ) {
-    val position by viewModel.currentPosition.collectAsState()
-    val duration by viewModel.songLength.collectAsState()
-    val isPlaying by viewModel.isPlaying.collectAsState()
-    val playerState by viewModel.playerState.collectAsState()
-    val presentationPosition = key(mediaId) {
-        rememberPresentationPosition(
-            sampledPositionMs = position,
-            durationMs = duration,
-            // Reduced motion changes the layout animations, not the word timing.
-            advancing = isPlaying && playerState == PlayerState.PLAYING,
-        )
-    }
+    val playerClock by viewModel.lyricClock.collectAsState(initial = viewModel.readLyricClock())
+    val clock = playerClock.takeIf { it.mediaId == mediaId } ?: LyricPlaybackClock()
+    val presentationPosition = key(mediaId) { rememberPresentationPosition(clock) }
+    val language = strings
+    val accessibility = remember(language) { language.amllAccessibilityLabels() }
     AmllLyricViewport(
         document = document,
         mediaId = mediaId,
-        sampledPositionMs = position,
+        sampledPositionMs = clock.positionMs,
         positionState = presentationPosition,
-        isPlaying = isPlaying,
+        isPlaying = clock.advancing,
         parameters = parameters,
         androidPresentation = androidPresentation,
+        seekGeneration = clock.seekGeneration,
+        accessibility = accessibility,
         onSeek = viewModel::onLyricLineClick,
         onInteraction = onInteraction,
         modifier = modifier,
     )
 }
 
-/** Advance the player's position sample on each frame so AMLL's word masks follow the audio. */
+internal fun AppStrings.amllAccessibilityLabels() = AmllLyricAccessibilityLabels(
+    lyrics = lyricsA11yTitle,
+    currentLyric = lyricsA11yCurrent,
+    seekToLyric = lyricsA11ySeek,
+    translation = ::lyricsA11yTranslation,
+    pronunciation = ::lyricsA11yPronunciation,
+    backingVocal = ::lyricsA11yBackingVocal,
+    currentAnnouncement = ::lyricsA11yAnnouncement,
+)
+
+/** A paused clock has no frame subscription. A seek with the same position still re-anchors. */
 @Composable
-private fun rememberPresentationPosition(
-    sampledPositionMs: Long,
-    durationMs: Long,
-    advancing: Boolean,
-): State<Long> {
-    val latestSampledPosition = rememberUpdatedState(sampledPositionMs)
-    return produceState(
-        initialValue = coerceAmllPresentationPosition(sampledPositionMs, durationMs),
-        durationMs,
-        advancing,
-    ) {
-        if (!advancing) {
-            snapshotFlow { latestSampledPosition.value }.collect { sample ->
-                value = coerceAmllPresentationPosition(sample, durationMs)
+private fun rememberPresentationPosition(clock: LyricPlaybackClock): State<Long> {
+    val latestClock = rememberUpdatedState(clock)
+    val projection = produceState<Pair<LyricPlaybackClock, Long>?>(null) {
+        snapshotFlow { latestClock.value }.collectLatest { sample ->
+            if (!sample.advancing) return@collectLatest
+            val anchored = coerceAmllPresentationPosition(sample.positionMs, sample.durationMs)
+            val anchorFrame = withFrameNanos { it }
+            var position = anchored
+            value = sample to position
+            while (sample.durationMs <= 0L || position < sample.durationMs) {
+                position = amllPresentationPositionAt(
+                    anchored, anchorFrame, withFrameNanos { it }, sample.durationMs,
+                )
+                value = sample to position
             }
-            return@produceState
         }
-
-        var observedSample = latestSampledPosition.value
-        var anchoredSample = coerceAmllPresentationPosition(observedSample, durationMs)
-        var anchorFrameNanos: Long? = null
-        while (true) {
-            val frameTimeNanos = withFrameNanos { it }
-            val currentSample = latestSampledPosition.value
-            if (anchorFrameNanos == null || currentSample != observedSample) {
-                observedSample = currentSample
-                anchoredSample = coerceAmllPresentationPosition(currentSample, durationMs)
-                anchorFrameNanos = frameTimeNanos
+    }
+    return remember(latestClock, projection) {
+        derivedStateOf {
+            val sample = latestClock.value
+            if (sample.advancing && projection.value?.first == sample) {
+                checkNotNull(projection.value).second
+            } else {
+                coerceAmllPresentationPosition(sample.positionMs, sample.durationMs)
             }
-
-            value = amllPresentationPositionAt(
-                anchoredSampleMs = anchoredSample,
-                anchorFrameNanos = checkNotNull(anchorFrameNanos),
-                frameTimeNanos = frameTimeNanos,
-                durationMs = durationMs,
-            )
         }
     }
 }

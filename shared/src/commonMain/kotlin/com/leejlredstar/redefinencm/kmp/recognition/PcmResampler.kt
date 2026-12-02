@@ -20,7 +20,10 @@ const val DEFAULT_RECOGNITION_DURATION_MILLIS: Long = AudioFingerprint.DURATION_
 fun prepareRecognitionSamples(
     captured: CapturedPcm,
     durationMillis: Long = DEFAULT_RECOGNITION_DURATION_MILLIS,
-): FloatArray {
+): FloatArray = prepareRecognitionSamples(captured, durationMillis) {}
+
+internal fun prepareRecognitionSamples(captured: CapturedPcm, durationMillis: Long, checkCancelled: () -> Unit): FloatArray {
+    checkCancelled()
     require(durationMillis > 0L) { strings.recordingDurationMustBePositive }
     require(captured.sampleRateHz > 0) { strings.recordingSampleRateInvalid }
 
@@ -37,6 +40,7 @@ fun prepareRecognitionSamples(
         strings.recordingSamplesInsufficient(requiredInput, captured.monoSamples.size)
     }
     for (index in 0 until requiredInput) {
+        if (index % 1024 == 0) checkCancelled()
         require(captured.monoSamples[index].isFinite()) {
             strings.recordingSampleValueInvalid(index)
         }
@@ -51,6 +55,7 @@ fun prepareRecognitionSamples(
         inputLength = requiredInput,
         sourceRateHz = captured.sampleRateHz,
         outputLength = targetCount,
+        checkCancelled = checkCancelled,
     )
 }
 
@@ -59,6 +64,7 @@ private fun windowedSincResample(
     inputLength: Int,
     sourceRateHz: Int,
     outputLength: Int,
+    checkCancelled: () -> Unit,
 ): FloatArray {
     val output = FloatArray(outputLength)
     val sourcePerOutput = sourceRateHz.toDouble() / RECOGNITION_SAMPLE_RATE_HZ.toDouble()
@@ -66,6 +72,7 @@ private fun windowedSincResample(
     val radius = 24.0
 
     for (outputIndex in output.indices) {
+        if (outputIndex % 256 == 0) checkCancelled()
         val sourcePosition = outputIndex * sourcePerOutput
         val firstInput = floor(sourcePosition - radius).toInt()
         val lastInput = ceil(sourcePosition + radius).toInt()

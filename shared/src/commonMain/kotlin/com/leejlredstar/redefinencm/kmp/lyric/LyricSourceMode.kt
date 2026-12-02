@@ -1,7 +1,15 @@
 package com.leejlredstar.redefinencm.kmp.lyric
 
 import com.leejlredstar.redefinencm.kmp.i18n.strings
+import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
+import com.leejlredstar.redefinencm.kmp.util.SettingKeys
+import com.leejlredstar.redefinencm.kmp.util.getStringAsync
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,12 +83,16 @@ enum class LyricSourceMode(
  * policy is [LyricSourceMode.BACKEND_ONLY]. An explicit update made while loading wins over the
  * older persisted snapshot.
  */
-internal class LyricSourceModeGate(
+class LyricSourceModeGate internal constructor(
     initialMode: LyricSourceMode = LyricSourceMode.DEFAULT,
 ) {
     private val ready = CompletableDeferred<Unit>()
     private val mutableMode = MutableStateFlow(initialMode)
     private var explicitUpdateCount = 0L
+    private val loadMutex = Mutex()
+
+    /** May run on an I/O worker immediately before starting an external read or publishing. */
+    fun allows(source: LyricSource): Boolean = currentModeOrNull()?.sourceOrder?.contains(source) == true
 
     val mode: StateFlow<LyricSourceMode> = mutableMode.asStateFlow()
 
@@ -100,6 +112,21 @@ internal class LyricSourceModeGate(
         if (mutableMode.value == mode) return false
         mutableMode.value = mode
         return true
+    }
+
+    internal suspend fun initialize(settings: PlatformSettings) = loadMutex.withLock {
+        if (!ready.isCompleted) {
+            val stored = try {
+                LyricSourceMode.fromStoredWireValue(
+                    settings.getStringAsync(SettingKeys.LYRIC_SOURCE_MODE, LyricSourceMode.DEFAULT.wireValue),
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                LyricSourceMode.BACKEND_ONLY
+            }
+            withContext(Dispatchers.Main) { completeInitialLoad(stored) }
+        }
     }
 
     suspend fun awaitMode(): LyricSourceMode {

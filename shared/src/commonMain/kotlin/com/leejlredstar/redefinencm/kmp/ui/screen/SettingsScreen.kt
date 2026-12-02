@@ -69,6 +69,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import com.leejlredstar.amll.compose.rememberReducedMotionEnabled
 import com.leejlredstar.redefinencm.kmp.data.MetadataCache
+import com.leejlredstar.redefinencm.kmp.data.auth.CredentialStore
 import com.leejlredstar.redefinencm.kmp.data.local.LocalLibraryStore
 import com.leejlredstar.redefinencm.kmp.getPlatform
 import com.leejlredstar.redefinencm.kmp.i18n.I18n
@@ -124,14 +125,12 @@ import com.leejlredstar.redefinencm.kmp.util.applySettingsBackup
 import com.leejlredstar.redefinencm.kmp.util.cellularPlaybackQuality
 import com.leejlredstar.redefinencm.kmp.util.consumeSettingsImportResult
 import com.leejlredstar.redefinencm.kmp.util.encodeSettingsBackup
-import com.leejlredstar.redefinencm.kmp.util.getBooleanAsync
-import com.leejlredstar.redefinencm.kmp.util.getLongAsync
-import com.leejlredstar.redefinencm.kmp.util.getStringAsync
 import com.leejlredstar.redefinencm.kmp.util.importSettingsBackup
 import com.leejlredstar.redefinencm.kmp.util.redactUrlUserInfo
 import com.leejlredstar.redefinencm.kmp.util.rememberExportFileLauncher
 import com.leejlredstar.redefinencm.kmp.util.rememberImportFileLauncher
 import com.leejlredstar.redefinencm.kmp.util.rememberNotificationAccess
+import com.leejlredstar.redefinencm.kmp.util.settingsCommits
 import com.leejlredstar.redefinencm.kmp.util.settingsImportCount
 import com.leejlredstar.redefinencm.kmp.util.settingsImportResult
 import com.leejlredstar.redefinencm.kmp.util.sourceCodeUrl
@@ -141,7 +140,6 @@ import com.leejlredstar.redefinencm.kmp.viewmodel.MainViewModel
 import com.leejlredstar.redefinencm.kmp.viewmodel.NowPlayingViewModel
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -224,8 +222,6 @@ fun SettingsScreen(
     var settingsLoaded by remember(settings) { mutableStateOf(false) }
     var settingsLoadError by remember(settings) { mutableStateOf<String?>(null) }
     var settingsLoadRequest by remember(settings) { mutableIntStateOf(0) }
-    var lyricSourceWriteGeneration by remember { mutableIntStateOf(0) }
-    var lyricDisplayWriteGeneration by remember { mutableIntStateOf(0) }
     var showImportConfirmation by remember { mutableStateOf(false) }
     val pendingImports by settingsImportCount.collectAsState()
     val importingBackup = pendingImports > 0
@@ -242,10 +238,21 @@ fun SettingsScreen(
         settingsMessage = null
     }
     val scope = rememberCoroutineScope()
+    val credentials = koinInject<CredentialStore>()
 
-    fun reloadSettingsSnapshot() {
-        // The provider switches and addresses live on the accounts page, which reads its own.
-        accountsViewModel.reload()
+    fun reloadLyricSource() {
+        lyricSourceMode = LyricSourceMode.fromStoredWireValue(
+            settings.getString(
+                SettingKeys.LYRIC_SOURCE_MODE,
+                LyricSourceMode.DEFAULT.wireValue,
+            ),
+        )
+        nowPlayingViewModel.setLyricSourceMode(lyricSourceMode)
+    }
+
+    suspend fun reloadSettingsSnapshot() {
+        // Restore the privacy gate before any potentially suspending account refresh.
+        reloadLyricSource()
         // An imported backup can carry another language or theme; show them at once. After a failed
         // write the stored values are the old ones, so this also takes back what the row showed.
         I18n.load(settings)
@@ -269,17 +276,10 @@ fun SettingsScreen(
         windowedLyricSurface?.setAlignment(desktopLyricAlignment)
         showTranslatedLyric = settings.getBoolean(SettingKeys.SHOW_TRANSLATED_LYRIC, SettingKeys.SHOW_TRANSLATED_LYRIC_DEFAULT)
         showRomanLyric = settings.getBoolean(SettingKeys.SHOW_ROMAN_LYRIC, false)
-        lyricSourceMode = LyricSourceMode.fromStoredWireValue(
-            settings.getString(
-                SettingKeys.LYRIC_SOURCE_MODE,
-                LyricSourceMode.DEFAULT.wireValue,
-            ),
-        )
         nowPlayingViewModel.setLyricDisplayOptions(
             showTranslation = showTranslatedLyric,
             showRomanization = showRomanLyric,
         )
-        nowPlayingViewModel.setLyricSourceMode(lyricSourceMode)
         useDynamicCover = settings.getBoolean(SettingKeys.USE_DYNAMIC_COVER, false)
         nowPlayingViewModel.setUseDynamicCover(useDynamicCover)
         audioOutputDeviceId = settings.getString(
@@ -287,85 +287,51 @@ fun SettingsScreen(
             SYSTEM_DEFAULT_AUDIO_OUTPUT_ID,
         )
         songTransitions.reloadPreferences()
-    }
-
-    fun flushSettings(
-        onPersisted: () -> Unit = {},
-        onFailure: () -> Unit = ::reloadSettingsSnapshot,
-    ) {
-        // Start undispatched so Android enqueues its DataStore barrier before another UI write
-        // can overtake it and make an older flush consume a newer write failure.
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            runCatching { settings.flush() }
-                .onSuccess { onPersisted() }
-                .onFailure { error ->
-                    onFailure()
-                    settingsMessage = strings.settingsSaveFailed(error.message ?: strings.unknownError)
-                }
-        }
+        // Finish the local enabled update before backup merge or a later queued screen edit.
+        accountsViewModel.reloadFromSettings()
     }
 
     fun persistSettings(
         write: () -> Unit,
-        onWritten: () -> Unit = {},
+        beforeWrite: () -> Unit = {},
         onPersisted: () -> Unit = {},
-        onFailure: () -> Unit = ::reloadSettingsSnapshot,
     ) {
-        val writeResult = runCatching(write)
-        if (writeResult.isFailure) {
-            onFailure()
-            settingsMessage = strings.settingsSaveFailed(writeResult.exceptionOrNull()?.message ?: strings.unknownError)
-            return
+        settingsCommits.submit {
+            try {
+                settings.awaitLoaded()
+                beforeWrite()
+                write()
+                settings.flush()
+                onPersisted()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                try {
+                    reloadSettingsSnapshot()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    settingsLoaded = false
+                    settingsLoadError = strings.settingsLoadFailed
+                }
+                settingsMessage = strings.settingSaveFailed
+            }
         }
-        onWritten()
-        flushSettings(onPersisted = onPersisted, onFailure = onFailure)
     }
 
     LaunchedEffect(settings, settingsLoadRequest) {
         settingsLoaded = false
         settingsLoadError = null
         try {
-            settings.awaitLoaded()
-            wifiQuality = settings.wifiPlaybackQuality().name
-            cellularQuality = settings.cellularPlaybackQuality().name
-            dlQuality = settings.getStringAsync(SettingKeys.DOWNLOAD_QUALITY, SettingKeys.DOWNLOAD_QUALITY_DEFAULT.name)
-            cacheLimit = MetadataCache.normalizeLimit(settings.getLongAsync(SettingKeys.METADATA_CACHE_LIMIT_MIB, MetadataCache.DefaultLimitMib))
-            replacePlaylist = settings.getBooleanAsync(SettingKeys.REPLACE_PLAYLIST, SettingKeys.REPLACE_PLAYLIST_DEFAULT)
-            checkUpdate = settings.getBooleanAsync(SettingKeys.CHECK_UPDATE, false)
-            searchPrediction = settings.getBooleanAsync(SettingKeys.SEARCH_PREDICTION, true)
-            showDownloadStatus = settings.getBooleanAsync(SettingKeys.SHOW_DOWNLOAD_STATUS, SettingKeys.SHOW_DOWNLOAD_STATUS_DEFAULT)
-            closeToTray = settings.getBooleanAsync(
-                SettingKeys.DESKTOP_CLOSE_TO_TRAY,
-                SettingKeys.DESKTOP_CLOSE_TO_TRAY_DEFAULT,
-            )
-            extraLyricSurfaceEnabled = settings.getBooleanAsync(SettingKeys.ENABLE_EXTRA_LYRIC_SURFACE, false)
-            optionalLyricSurface?.setEnabled(extraLyricSurfaceEnabled)
-            desktopLyricLocked = settings.getBooleanAsync(SettingKeys.DESKTOP_LYRIC_LOCKED, false)
-            desktopLyricAlignment = LyricSurfaceAlignment.fromWireValueOrDefault(
-                settings.getStringAsync(SettingKeys.DESKTOP_LYRIC_ALIGNMENT, ""),
-            )
-            windowedLyricSurface?.setLocked(desktopLyricLocked)
-            windowedLyricSurface?.setAlignment(desktopLyricAlignment)
-            showTranslatedLyric = settings.getBooleanAsync(SettingKeys.SHOW_TRANSLATED_LYRIC, SettingKeys.SHOW_TRANSLATED_LYRIC_DEFAULT)
-            showRomanLyric = settings.getBooleanAsync(SettingKeys.SHOW_ROMAN_LYRIC, false)
-            lyricSourceMode = LyricSourceMode.fromStoredWireValue(
-                settings.getStringAsync(
-                    SettingKeys.LYRIC_SOURCE_MODE,
-                    LyricSourceMode.DEFAULT.wireValue,
-                ),
-            )
-            nowPlayingViewModel.setLyricDisplayOptions(
-                showTranslation = showTranslatedLyric,
-                showRomanization = showRomanLyric,
-            )
-            nowPlayingViewModel.setLyricSourceMode(lyricSourceMode)
-            useDynamicCover = settings.getBooleanAsync(SettingKeys.USE_DYNAMIC_COVER, false)
-            nowPlayingViewModel.setUseDynamicCover(useDynamicCover)
+            settingsCommits.ordered {
+                settings.awaitLoaded()
+                reloadSettingsSnapshot()
+            }
             settingsLoaded = true
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (failure: Throwable) {
-            settingsLoadError = failure.message ?: strings.settingsLoadFailed
+        } catch (_: Exception) {
+            settingsLoadError = strings.settingsLoadFailed
         }
     }
 
@@ -387,9 +353,8 @@ fun SettingsScreen(
         settingsMessage = when (result) {
             SettingsBackupImportResult.Imported -> strings.settingsImported
             SettingsBackupImportResult.Rejected -> strings.settingsImportNotApplied
-            is SettingsBackupImportResult.SettingsSaveFailed -> strings.settingsSaveFailed(
-                redactUrlUserInfo(result.cause.message ?: strings.unknownError),
-            )
+            is SettingsBackupImportResult.SettingsSaveFailed -> strings.settingsImportSettingsMayBePartial
+            is SettingsBackupImportResult.SettingsRefreshFailed -> strings.settingsImportedRefreshFailed
             is SettingsBackupImportResult.LibraryFailed -> strings.settingsImportedLibraryFailed(
                 redactUrlUserInfo(result.cause.message ?: strings.unknownError),
             )
@@ -406,13 +371,15 @@ fun SettingsScreen(
         scope.launch {
             importSettingsBackup(
                 json = json,
-                applySettings = { applySettingsBackup(it, settings) },
-                flushSettings = settings::flush,
-                onSettingsApplied = {
-                    lyricSourceWriteGeneration += 1
-                    lyricDisplayWriteGeneration += 1
-                    reloadSettingsSnapshot()
+                applySettings = { text ->
+                    applySettingsBackup(text, settings, credentials, onPreferencesApplied = {
+                        if (settings.getString(SettingKeys.LYRIC_SOURCE_MODE, "") == LyricSourceMode.BACKEND_ONLY.wireValue) {
+                            nowPlayingViewModel.setLyricSourceMode(LyricSourceMode.BACKEND_ONLY)
+                        }
+                    })
                 },
+                flushSettings = settings::flush,
+                onSettingsApplied = {},
                 reloadSettings = ::reloadSettingsSnapshot,
                 importLibrary = localLibrary::importPlaylists,
             )
@@ -465,8 +432,7 @@ fun SettingsScreen(
                     count = playbackSettingCount,
                     supportingText = QualityAvailabilityNote,
                 ) { v ->
-                    wifiQuality = v.name
-                    persistSettings({ settings.setString(SettingKeys.ONLINE_PLAY_QUALITY_WIFI, v.name) })
+                    persistSettings({ settings.setString(SettingKeys.ONLINE_PLAY_QUALITY_WIFI, v.name) }, onPersisted = { wifiQuality = v.name })
                 }
                 if (cellularRows > 0) {
                     SettingsDropdown(
@@ -477,8 +443,7 @@ fun SettingsScreen(
                         count = playbackSettingCount,
                         supportingText = QualityAvailabilityNote,
                     ) { v ->
-                        cellularQuality = v.name
-                        persistSettings({ settings.setString(SettingKeys.ONLINE_PLAY_QUALITY_CELLULAR, v.name) })
+                        persistSettings({ settings.setString(SettingKeys.ONLINE_PLAY_QUALITY_CELLULAR, v.name) }, onPersisted = { cellularQuality = v.name })
                     }
                 }
                 if (supportsAudioOutputDeviceSelection) {
@@ -487,13 +452,15 @@ fun SettingsScreen(
                         index = 1 + cellularRows,
                         count = playbackSettingCount,
                     ) { deviceId ->
-                        audioOutputDeviceId = deviceId
                         persistSettings(
                             write = {
                                 settings.setString(SettingKeys.AUDIO_OUTPUT_DEVICE, deviceId)
                             },
                             // Move the track that is playing now, not just the next one.
-                            onWritten = { nowPlayingViewModel.reopenAudioOutput() },
+                            onPersisted = {
+                                audioOutputDeviceId = deviceId
+                                nowPlayingViewModel.reopenAudioOutput()
+                            },
                         )
                     }
                 }
@@ -507,8 +474,7 @@ fun SettingsScreen(
                     count = playbackSettingCount,
                     supportingText = strings.playWholeListOnTapHint,
                 ) { v ->
-                    replacePlaylist = v
-                    persistSettings({ settings.setBoolean(SettingKeys.REPLACE_PLAYLIST, v) })
+                    persistSettings({ settings.setBoolean(SettingKeys.REPLACE_PLAYLIST, v) }, onPersisted = { replacePlaylist = v })
                 }
                 if (supportsDynamicNowPlayingCover) {
                     SettingsSwitch(
@@ -517,10 +483,12 @@ fun SettingsScreen(
                         index = 2 + cellularRows + outputDeviceRows,
                         count = playbackSettingCount,
                     ) { enabled ->
-                        useDynamicCover = enabled
                         persistSettings(
                             write = { settings.setBoolean(SettingKeys.USE_DYNAMIC_COVER, enabled) },
-                            onWritten = { nowPlayingViewModel.setUseDynamicCover(enabled) },
+                            onPersisted = {
+                                useDynamicCover = enabled
+                                nowPlayingViewModel.setUseDynamicCover(enabled)
+                            },
                         )
                     }
                 }
@@ -550,22 +518,14 @@ fun SettingsScreen(
                     index = 0,
                     count = lyricSettingCount,
                 ) { mode ->
-                    val writeGeneration = ++lyricSourceWriteGeneration
-                    lyricSourceMode = mode
                     persistSettings(
-                        write = {
-                            settings.setString(SettingKeys.LYRIC_SOURCE_MODE, mode.wireValue)
-                        },
-                        onWritten = {
-                            if (writeGeneration == lyricSourceWriteGeneration) {
+                        write = { settings.setString(SettingKeys.LYRIC_SOURCE_MODE, mode.wireValue) },
+                        beforeWrite = {
+                            if (mode == LyricSourceMode.BACKEND_ONLY) {
                                 nowPlayingViewModel.setLyricSourceMode(mode)
                             }
                         },
-                        onFailure = {
-                            if (writeGeneration == lyricSourceWriteGeneration) {
-                                reloadSettingsSnapshot()
-                            }
-                        },
+                        onPersisted = ::reloadLyricSource,
                     )
                 }
                 if (optionalLyricSurface != null) {
@@ -578,12 +538,12 @@ fun SettingsScreen(
                         supportingText = strings.lyricNotificationBlocked
                             .takeIf { extraLyricSurfaceEnabled && notificationAccess?.allowed == false },
                     ) { enabled ->
-                        extraLyricSurfaceEnabled = enabled
                         // Asked here, where the reason is plain, rather than at every launch.
                         if (enabled) notificationAccess?.request()
                         persistSettings(
                             write = { settings.setBoolean(SettingKeys.ENABLE_EXTRA_LYRIC_SURFACE, enabled) },
-                            onWritten = {
+                            onPersisted = {
+                                extraLyricSurfaceEnabled = enabled
                                 optionalLyricSurface.setEnabled(enabled)
                             },
                         )
@@ -597,10 +557,10 @@ fun SettingsScreen(
                         count = lyricSettingCount,
                         supportingText = strings.desktopLyricsLockHint,
                     ) { locked ->
-                        desktopLyricLocked = locked
                         persistSettings(
                             write = { settings.setBoolean(SettingKeys.DESKTOP_LYRIC_LOCKED, locked) },
-                            onWritten = {
+                            onPersisted = {
+                                desktopLyricLocked = locked
                                 windowedLyricSurface.setLocked(locked)
                             },
                         )
@@ -610,7 +570,6 @@ fun SettingsScreen(
                         index = 2 + surfaceRows,
                         count = lyricSettingCount,
                     ) { alignment ->
-                        desktopLyricAlignment = alignment
                         persistSettings(
                             write = {
                                 settings.setString(
@@ -618,7 +577,8 @@ fun SettingsScreen(
                                     alignment.wireValue,
                                 )
                             },
-                            onWritten = {
+                            onPersisted = {
+                                desktopLyricAlignment = alignment
                                 windowedLyricSurface.setAlignment(alignment)
                             },
                         )
@@ -630,19 +590,11 @@ fun SettingsScreen(
                     index = lyricSettingCount - 2,
                     count = lyricSettingCount,
                 ) { v ->
-                    val writeGeneration = ++lyricDisplayWriteGeneration
-                    showTranslatedLyric = v
                     persistSettings(
-                        write = {
-                            settings.setBoolean(SettingKeys.SHOW_TRANSLATED_LYRIC, v)
-                        },
+                        write = { settings.setBoolean(SettingKeys.SHOW_TRANSLATED_LYRIC, v) },
                         onPersisted = {
-                            if (writeGeneration == lyricDisplayWriteGeneration) {
-                                nowPlayingViewModel.setLyricDisplayOptions(
-                                    showTranslation = v,
-                                    showRomanization = showRomanLyric,
-                                )
-                            }
+                            showTranslatedLyric = v
+                            nowPlayingViewModel.setLyricDisplayOptions(v, showRomanLyric)
                         },
                     )
                 }
@@ -653,17 +605,11 @@ fun SettingsScreen(
                     count = lyricSettingCount,
                     supportingText = strings.showRomanizationHint,
                 ) { v ->
-                    val writeGeneration = ++lyricDisplayWriteGeneration
-                    showRomanLyric = v
                     persistSettings(
                         write = { settings.setBoolean(SettingKeys.SHOW_ROMAN_LYRIC, v) },
                         onPersisted = {
-                            if (writeGeneration == lyricDisplayWriteGeneration) {
-                                nowPlayingViewModel.setLyricDisplayOptions(
-                                    showTranslation = showTranslatedLyric,
-                                    showRomanization = v,
-                                )
-                            }
+                            showRomanLyric = v
+                            nowPlayingViewModel.setLyricDisplayOptions(showTranslatedLyric, v)
                         },
                     )
                 }
@@ -678,8 +624,7 @@ fun SettingsScreen(
                     count = 2,
                     supportingText = strings.downloadQualityHint,
                 ) { v ->
-                    dlQuality = v.name
-                    persistSettings({ settings.setString(SettingKeys.DOWNLOAD_QUALITY, v.name) })
+                    persistSettings({ settings.setString(SettingKeys.DOWNLOAD_QUALITY, v.name) }, onPersisted = { dlQuality = v.name })
                 }
                 SettingsSwitch(
                     showDownloadStatus,
@@ -688,8 +633,7 @@ fun SettingsScreen(
                     count = 2,
                     supportingText = strings.showDownloadStatusHint,
                 ) { v ->
-                    showDownloadStatus = v
-                    persistSettings({ settings.setBoolean(SettingKeys.SHOW_DOWNLOAD_STATUS, v) })
+                    persistSettings({ settings.setBoolean(SettingKeys.SHOW_DOWNLOAD_STATUS, v) }, onPersisted = { showDownloadStatus = v })
                 }
             }
 
@@ -708,8 +652,7 @@ fun SettingsScreen(
                     index = 0,
                     count = generalCount,
                 ) { setting ->
-                    I18n.apply(setting)
-                    persistSettings({ settings.setString(SettingKeys.APP_LANGUAGE, setting.wireValue) })
+                    persistSettings({ settings.setString(SettingKeys.APP_LANGUAGE, setting.wireValue) }, onPersisted = { I18n.apply(setting) })
                 }
                 // The user picks light or dark here, or leaves it to the system.
                 SettingsDropdownRow(
@@ -721,8 +664,7 @@ fun SettingsScreen(
                     index = languageRows,
                     count = generalCount,
                 ) { mode ->
-                    ThemePreferences.setMode(mode)
-                    persistSettings({ settings.setString(SettingKeys.THEME_MODE, mode.wireValue) })
+                    persistSettings({ settings.setString(SettingKeys.THEME_MODE, mode.wireValue) }, onPersisted = { ThemePreferences.setMode(mode) })
                 }
                 if (dynamicColorSupported) {
                     SettingsSwitch(
@@ -732,8 +674,7 @@ fun SettingsScreen(
                         count = generalCount,
                         supportingText = strings.useWallpaperColorsHint,
                     ) { v ->
-                        ThemePreferences.setDynamicColor(v)
-                        persistSettings({ settings.setBoolean(SettingKeys.DYNAMIC_COLOR, v) })
+                        persistSettings({ settings.setBoolean(SettingKeys.DYNAMIC_COLOR, v) }, onPersisted = { ThemePreferences.setDynamicColor(v) })
                     }
                 }
                 SettingsSwitch(
@@ -743,8 +684,7 @@ fun SettingsScreen(
                     count = generalCount,
                     supportingText = strings.searchSuggestionsHint,
                 ) { v ->
-                    searchPrediction = v
-                    persistSettings({ settings.setBoolean(SettingKeys.SEARCH_PREDICTION, v) })
+                    persistSettings({ settings.setBoolean(SettingKeys.SEARCH_PREDICTION, v) }, onPersisted = { searchPrediction = v })
                 }
                 if (hasSystemTray) {
                     SettingsSwitch(
@@ -754,8 +694,7 @@ fun SettingsScreen(
                         count = generalCount,
                         supportingText = strings.closeToTrayHint,
                     ) { v ->
-                        closeToTray = v
-                        persistSettings({ settings.setBoolean(SettingKeys.DESKTOP_CLOSE_TO_TRAY, v) })
+                        persistSettings({ settings.setBoolean(SettingKeys.DESKTOP_CLOSE_TO_TRAY, v) }, onPersisted = { closeToTray = v })
                     }
                 }
                 SettingsSwitch(
@@ -764,8 +703,7 @@ fun SettingsScreen(
                     index = themeRows + 1 + trayRows,
                     count = generalCount,
                 ) { v ->
-                    checkUpdate = v
-                    persistSettings({ settings.setBoolean(SettingKeys.CHECK_UPDATE, v) })
+                    persistSettings({ settings.setBoolean(SettingKeys.CHECK_UPDATE, v) }, onPersisted = { checkUpdate = v })
                 }
                 SettingsButton(
                     strings.checkUpdatesNow,
@@ -797,10 +735,9 @@ fun SettingsScreen(
                     count = 3,
                     supportingText = listOf(strings.metadataCacheLimitHint),
                 ) { value ->
-                    cacheLimit = value
                     persistSettings(
                         write = { settings.setLong(SettingKeys.METADATA_CACHE_LIMIT_MIB, value) },
-                        onPersisted = { cacheRefreshRequest += 1 },
+                        onPersisted = { cacheLimit = value; cacheRefreshRequest += 1 },
                     )
                 }
                 SettingsButton(
@@ -838,7 +775,11 @@ fun SettingsScreen(
                     // The local account's playlists travel with the settings (AGENTS.md D6).
                     scope.launch {
                         try {
-                            launchExport(encodeSettingsBackup(settings, localLibrary.snapshot()))
+                            val json = settingsCommits.ordered {
+                                val library = localLibrary.snapshotForBackup()
+                                withContext(Dispatchers.Default) { encodeSettingsBackup(settings, library) }
+                            }
+                            launchExport(json)
                         } catch (cancelled: CancellationException) { throw cancelled }
                         catch (_: Exception) { settingsMessage = strings.settingsExportFailed }
                     }

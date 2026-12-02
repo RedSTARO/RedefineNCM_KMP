@@ -41,10 +41,10 @@ class RepositoryStorageFailureTest {
         val repository = Repository(NCMApi(client), AppDatabase(driver))
         driver.close()
         try {
-            val level = repository.getUserLevel(42).toList().single()
+            val level = repository.getUserLevel(NcmAccountRequest(NcmAccountBinding(42, "MUSIC_U=mock")) { true }).toList().single()
             assertEquals(CacheThenNetworkSource.NETWORK, level.source)
             assertEquals(42L, level.value.data?.userId)
-            assertEquals(42L, repository.refreshUserLevel(42)?.data?.userId)
+            assertEquals(42L, repository.refreshUserLevel(NcmAccountRequest(NcmAccountBinding(42, "MUSIC_U=mock")) { true })?.data?.userId)
             assertEquals("[00:01.00]line", repository.getLyric(1).toList().single()?.lrc?.lyric)
             // An explicit request to cache for later use must not falsely report durable success.
             assertEquals(LyricCacheStatus.Failed, repository.cacheLyric(1))

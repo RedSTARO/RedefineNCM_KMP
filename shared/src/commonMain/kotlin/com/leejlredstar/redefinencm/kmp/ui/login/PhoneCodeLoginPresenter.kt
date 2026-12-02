@@ -81,10 +81,12 @@ class PhoneCodeLoginPresenter : LoginMethodPresenter {
         }
 
         fun sendCode() {
+            if (!isActive) return
             flow.setPhone(session.phone.text.toString())
             flow.sendCode()
         }
         fun verify() {
+            if (!isActive) return
             flow.setCode(session.code.text.toString())
             flow.verify()
         }

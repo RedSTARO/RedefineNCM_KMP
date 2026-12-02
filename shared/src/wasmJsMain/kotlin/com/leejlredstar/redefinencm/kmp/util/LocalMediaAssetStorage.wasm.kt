@@ -25,6 +25,7 @@ actual object LocalMediaAssetStorage {
     actual suspend fun replaceLyrics(
         songId: Long,
         files: List<LocalTextMediaAsset>,
+        canPublish: () -> Boolean,
     ) {
         val validated = validateLocalLyricAssets(songId, files)
         val payload = buildJsonArray {
@@ -41,6 +42,7 @@ actual object LocalMediaAssetStorage {
             replaceWebLyrics(
                 songId = songId.toString(),
                 payload = payload,
+                canPublish = canPublish,
                 onSuccess = { onSuccess(Unit) },
                 onError = onError,
             )
@@ -50,6 +52,7 @@ actual object LocalMediaAssetStorage {
     actual suspend fun readLyrics(
         songId: Long,
         fileNames: Set<String>,
+        canRead: () -> Boolean,
     ): List<LocalTextMediaAsset> {
         val requestedFileNames = validateLocalLyricFileNames(songId, fileNames)
         if (requestedFileNames.isEmpty()) return emptyList()
@@ -61,6 +64,7 @@ actual object LocalMediaAssetStorage {
                 readWebLyrics(
                     songId = songId.toString(),
                     requestedPayload = requestedPayload,
+                    canRead = { continuation.isActive && canRead() },
                     onSuccess = success@{ payload ->
                         if (!continuation.isActive) return@success
                         val decoded = runCatching {
@@ -114,19 +118,16 @@ actual object LocalMediaAssetStorage {
     actual suspend fun inspect(songId: Long): LocalMediaAssetSnapshot {
         requireLocalMediaSongId(songId)
         return webLocalMediaAssetMutex.withLock {
-            val names = listWebAssetNames(songId)
+            val names = listWebAssetNames(listOf(songId))
             localMediaAssetSnapshot(songId, names)
         }
     }
 
     actual suspend fun inspectAll(songIds: Collection<Long>): Map<Long, LocalMediaAssetSnapshot> {
         songIds.forEach(::requireLocalMediaSongId)
-        // The OPFS bridge filters the directory by song id on the JavaScript side, so one lock
-        // spans the calls but each song still lists its own names.
+        if (songIds.isEmpty()) return emptyMap()
         return webLocalMediaAssetMutex.withLock {
-            songIds.distinct().associateWith { songId ->
-                localMediaAssetSnapshot(songId, listWebAssetNames(songId))
-            }
+            localMediaAssetSnapshots(songIds, listWebAssetNames(songIds))
         }
     }
 
@@ -205,10 +206,10 @@ internal suspend fun awaitWebArtworkResource(
     )
 }
 
-private suspend fun listWebAssetNames(songId: Long): List<String> =
+private suspend fun listWebAssetNames(songIds: Collection<Long>): List<String> =
     suspendCancellableCoroutine { continuation ->
         inspectWebAssets(
-            songId = songId.toString(),
+            songIds = songIds.joinToString(","),
             onSuccess = success@{ payload ->
                 if (!continuation.isActive) return@success
                 val names = runCatching {
@@ -232,6 +233,7 @@ private suspend fun listWebAssetNames(songId: Long): List<String> =
 private fun replaceWebLyrics(
     songId: String,
     payload: String,
+    canPublish: () -> Boolean,
     onSuccess: () -> Unit,
     onError: (String) -> Unit,
 ): Unit = js(
@@ -254,12 +256,15 @@ private fun replaceWebLyrics(
             const staged = [];
             const backups = [];
             const published = [];
-            const copyFile = async (sourceName, targetName) => {
+            const verifyPublish = () => { if (!canPublish()) throw new Error("Lyric source permission was revoked"); };
+            const copyFile = async (sourceName, targetName, publishing = false) => {
                 const source = await (await directory.getFileHandle(sourceName)).getFile();
+                if (publishing) verifyPublish();
                 const target = await directory.getFileHandle(targetName, { create: true });
                 const writer = await target.createWritable();
                 try {
                     await writer.write(source);
+                    if (publishing) verifyPublish();
                     await writer.close();
                 } catch (error) {
                     await writer.abort?.();
@@ -267,6 +272,7 @@ private fun replaceWebLyrics(
                 }
             };
             try {
+                verifyPublish();
                 for (const asset of assets) {
                     const temporaryName = "." + asset.fileName + "." + token + ".asset-pending";
                     staged.push([temporaryName, asset.fileName]);
@@ -282,16 +288,19 @@ private fun replaceWebLyrics(
                 }
                 for await (const [name, handle] of directory.entries()) {
                     if (handle.kind !== "file" || !lyricPattern.test(name)) continue;
+                    verifyPublish();
                     const backupName = "." + name + "." + token + ".asset-backup";
                     await copyFile(name, backupName);
                     backups.push([backupName, name]);
                     await directory.removeEntry(name).catch(error => { if (error?.name !== "NotFoundError") throw error; });
                 }
                 for (const [temporaryName, targetName] of staged) {
-                    await copyFile(temporaryName, targetName);
+                    verifyPublish();
                     published.push(targetName);
+                    await copyFile(temporaryName, targetName, true);
                     await directory.removeEntry(temporaryName).catch(() => {});
                 }
+                verifyPublish();
                 for (const [backupName] of backups) {
                     await directory.removeEntry(backupName).catch(() => {});
                 }
@@ -327,6 +336,7 @@ private fun replaceWebLyrics(
 private fun readWebLyrics(
     songId: String,
     requestedPayload: String,
+    canRead: () -> Boolean,
     onSuccess: (String) -> Unit,
     onError: (String) -> Unit,
 ): Unit = js(
@@ -343,6 +353,7 @@ private fun readWebLyrics(
             ) {
                 throw new Error("redefinencm:invalid-lyric-names");
             }
+            if (!canRead()) { onSuccess("[]"); return; }
             const root = await navigator.storage.getDirectory();
             let directory;
             try {
@@ -356,6 +367,7 @@ private fun readWebLyrics(
             }
             const result = [];
             for (const name of requestedNames) {
+                if (!canRead()) { onSuccess("[]"); return; }
                 try {
                     const handle = await directory.getFileHandle(name);
                     let file;
@@ -366,6 +378,7 @@ private fun readWebLyrics(
                         if (error?.name === "NotFoundError") continue;
                         throw error;
                     }
+                    if (!canRead()) { onSuccess("[]"); return; }
                     result.push({ fileName: name, content: await file.text() });
                 } catch (error) {
                     if (error?.name !== "NotFoundError") throw error;
@@ -466,7 +479,7 @@ private fun replaceWebArtwork(
 )
 
 private fun inspectWebAssets(
-    songId: String,
+    songIds: String,
     onSuccess: (String) -> Unit,
     onError: (String) -> Unit,
 ): Unit = js(
@@ -486,15 +499,13 @@ private fun inspectWebAssets(
                 }
                 throw error;
             }
-            const lyricPattern = new RegExp("^" + songId + "\\.lyric\\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}$");
-            const artworkPattern = new RegExp("^" + songId + "\\.cover\\.[A-Za-z0-9]{1,12}$");
+            const requested = new Set(songIds.split(","));
+            const sidecar = /^([1-9][0-9]*)\.(?:lyric\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}|cover\.[A-Za-z0-9]{1,12})$/;
             const names = [];
             for await (const [name, handle] of directory.entries()) {
-                if (handle.kind === "file" && (lyricPattern.test(name) || artworkPattern.test(name))) {
-                    names.push(name);
-                }
+                const match = handle.kind === "file" && sidecar.exec(name);
+                if (match && requested.has(match[1])) names.push(name);
             }
-            names.sort();
             onSuccess(JSON.stringify(names));
         })().catch(error => onError(((error instanceof TypeError && /createWritable/.test(error?.message || "")) ? "redefinencm:assets-need-opfs" : error?.name === "QuotaExceededError" ? "redefinencm:storage-full" : (error?.name === "SecurityError" || error?.name === "NotAllowedError") ? "redefinencm:storage-denied" : (error instanceof TypeError && /fetch|network|load failed/i.test(error?.message || "")) ? "redefinencm:network-failed" : (error?.message || String(error)))));
     }""",

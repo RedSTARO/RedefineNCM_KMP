@@ -2,6 +2,8 @@ package com.leejlredstar.redefinencm.kmp.data
 
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import com.leejlredstar.redefinencm.kmp.data.api.HttpClientFactory
+import com.leejlredstar.redefinencm.kmp.data.api.ApiJson
+import com.leejlredstar.redefinencm.kmp.data.api.dto.UserLevelResponse
 import com.leejlredstar.redefinencm.kmp.data.api.NCMApi
 import com.leejlredstar.redefinencm.kmp.data.db.AppDatabase
 import com.leejlredstar.redefinencm.kmp.test.parseQuery
@@ -75,7 +77,10 @@ class PlaybackAccountSnapshotTest {
                 requests.single { it.first == "/record/recent/song" }.second["limit"],
             )
             val cached = assertNotNull(database.cachedUserLevelQueries.selectByUid(42).executeAsOneOrNull())
-            assertTrue(cached.contains("\"nowPlayCount\":11"))
+            val row = ApiJson.decodeFromString<BoundAccountCache>(cached)
+            assertEquals(42L, row.uid)
+            assertEquals(ncmCredentialKey("MUSIC_U=account-snapshot"), row.credentialKey)
+            assertEquals(11L, ApiJson.decodeFromString<UserLevelResponse>(row.payload).data?.nowPlayCount)
         } finally {
             driver.close()
             client.close()

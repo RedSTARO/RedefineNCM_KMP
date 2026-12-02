@@ -99,7 +99,6 @@ class PlaybackReportingCoordinator(
         player.currentMedia.map { PlaybackReportingSignal.MEDIA },
         player.state.map { PlaybackReportingSignal.STATE },
         player.isPlaying.map { PlaybackReportingSignal.IS_PLAYING },
-        player.position.map { PlaybackReportingSignal.POSITION },
         player.positionDiscontinuity.map { PlaybackReportingSignal.SEEK },
         player.duration.map { PlaybackReportingSignal.DURATION },
         player.shuffleEnabled.map { PlaybackReportingSignal.SHUFFLE },
@@ -340,7 +339,10 @@ class PlaybackReportingCoordinator(
         credentialCookie: String,
     ): PlaybackAccountSnapshot? = withTimeoutOrNull(ACCOUNT_READBACK_TIMEOUT_MILLIS) {
         try {
-            repository.getPlaybackAccountSnapshot(uid, credentialCookie = credentialCookie)
+            repository.getPlaybackAccountSnapshot(uid, credentialCookie = credentialCookie) {
+                settings.getLong(SettingKeys.UID, 0L) == uid &&
+                    HttpClientFactory.cleanCookie(settings.getString(SettingKeys.COOKIE, "")) == credentialCookie
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

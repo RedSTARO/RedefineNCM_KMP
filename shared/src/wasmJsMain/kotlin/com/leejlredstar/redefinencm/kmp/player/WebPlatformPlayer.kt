@@ -12,7 +12,6 @@ import com.leejlredstar.redefinencm.kmp.transition.TransitionPlan
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import com.leejlredstar.redefinencm.kmp.util.SettingKeys
 import com.leejlredstar.redefinencm.kmp.util.SoundQuality
-import com.leejlredstar.redefinencm.kmp.util.DownloadedSongsCache
 import com.leejlredstar.redefinencm.kmp.util.WebDownloadStorage
 import com.leejlredstar.redefinencm.kmp.util.onlinePlaybackQuality
 import kotlinx.browser.document
@@ -29,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.w3c.dom.HTMLAudioElement
 import org.w3c.dom.events.Event
 import kotlin.JsFun
@@ -64,7 +64,7 @@ class WebPlatformPlayer(
         resolveStreamUrl(
             mediaId = mediaId,
             providers = providers,
-            // The browser has no local download store to prefer.
+            // OPFS needs an owned object URL, which the calling deck resolves and releases.
             localAudioUri = { null },
             onlineUrl = { id, quality -> repo.getSongUrl(id, quality.name.lowercase()) },
             quality = { settings.onlinePlaybackQuality() },
@@ -82,7 +82,8 @@ class WebPlatformPlayer(
 
     private var armedPlan: TransitionPlan? = null
     private var preparedPlan: TransitionPlan? = null
-    private var preparedDeck: HTMLAudioElement? = null
+    private class PreparedDeck(val audio: HTMLAudioElement, val objectUrl: String?)
+    private var preparedDeck: PreparedDeck? = null
     private var prepareJob: Job? = null
     private var transitionJob: Job? = null
     private var blend: WebBlend? = null
@@ -92,6 +93,8 @@ class WebPlatformPlayer(
         val plan: TransitionPlan,
         val deck: HTMLAudioElement,
         val outgoing: HTMLAudioElement,
+        val incomingObjectUrl: String?,
+        val outgoingObjectUrl: String?,
         val outgoingInfo: MediaInfo?,
         val incomingInfo: MediaInfo?,
     ) {
@@ -396,17 +399,25 @@ class WebPlatformPlayer(
         if (autoplay) resolveAndLoad(media, generation, pendingSeekMs)
     }
 
+    private suspend fun localObjectUrl(mediaId: String): String? {
+        val songId = mediaId.toProviderItemIdOrNull()?.neteaseIdOrNull ?: return null
+        return try {
+            WebDownloadStorage.localAudioUri(songId)?.let { WebDownloadStorage.createObjectUrl(it) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun resolveAndLoad(media: MediaInfo, generation: Long, startMs: Long) {
         resolveJob = scope.launch {
             var createdObjectUrl: String? = null
             var createdArtworkUrl: String? = null
             try {
-                DownloadedSongsCache.ensureInitialized()
-                createdObjectUrl = media.id.toLongOrNull()
-                    ?.let { DownloadedSongsCache.snapshot()[it]?.uri }
-                    ?.let { uri -> runCatching { WebDownloadStorage.createObjectUrl(uri) }.getOrNull() }
+                createdObjectUrl = localObjectUrl(media.id)
                 if (createdObjectUrl != null) {
-                    createdArtworkUrl = media.id.toLongOrNull()
+                    createdArtworkUrl = media.id.toProviderItemIdOrNull()?.neteaseIdOrNull
                         ?.let { songId ->
                             runCatching {
                                 localMediaAssets.resolveArtworkUri(songId)
@@ -691,12 +702,13 @@ class WebPlatformPlayer(
 
     private fun handleNaturalEnd() {
         blend?.let { active ->
-            // The outgoing track ran out inside the blend: the incoming one takes over now.
-            if (!active.swapped) {
-                swapToIncoming(active)
-                return
+            // An early EOF cannot promote a standby that never started or stalled at entry.
+            if (!active.swapped && incomingHasAdvanced(active)) {
+                finishBlend(active)
+                if (active.swapped) return
             }
         }
+        abandonTransition(dropPlan = true)
         stopPositionSync()
         _isPlaying.value = false
         val next = queueModel.next(repeat = false)
@@ -808,42 +820,60 @@ class WebPlatformPlayer(
         discardPrepared()
         preparedPlan = plan
         prepareJob = scope.launch {
-            val url = quietResolver.resolve(plan.incomingMediaId) ?: return@launch
-            if (released || armedPlan != plan) return@launch
-            val deck = document.createElement("audio") as HTMLAudioElement
-            deck.preload = "auto"
-            deck.autoplay = false
-            deck.volume = 0.0
-            deck.src = url
-            deck.load()
-            if (!awaitMediaEvent(deck, "loadedmetadata")) {
-                releaseDeck(deck)
-                return@launch
+            var objectUrl: String? = null
+            var element: HTMLAudioElement? = null
+            try {
+                withTimeoutOrNull(PREPARE_LEAD_MS) {
+                    objectUrl = localObjectUrl(plan.incomingMediaId)
+                    val url = objectUrl ?: quietResolver.resolve(plan.incomingMediaId) ?: return@withTimeoutOrNull
+                    if (released || armedPlan != plan) return@withTimeoutOrNull
+                    val deck = document.createElement("audio") as HTMLAudioElement
+                    element = deck
+                    deck.preload = "auto"
+                    deck.autoplay = false
+                    deck.volume = 0.0
+                    deck.src = url
+                    deck.load()
+                    if (!awaitMediaReady(deck, 1, "loadedmetadata")) return@withTimeoutOrNull
+                    val entry = plan.incomingEntryMs / 1_000.0
+                    if (!deck.duration.isFinite() || entry >= deck.duration) return@withTimeoutOrNull
+                    deck.currentTime = entry
+                    if (!awaitMediaReady(deck, 3, "canplay") || released || armedPlan != plan) {
+                        return@withTimeoutOrNull
+                    }
+                    preparedDeck = PreparedDeck(deck, objectUrl)
+                    element = null
+                    objectUrl = null
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // Preparing a future song is best effort; ordinary playback can still resolve it.
+            } finally {
+                element?.let(::releaseDeck)
+                objectUrl?.let(WebDownloadStorage::revokeObjectUrl)
             }
-            deck.currentTime = plan.incomingEntryMs / 1_000.0
-            if (!awaitMediaEvent(deck, "canplay") || released || armedPlan != plan) {
-                releaseDeck(deck)
-                return@launch
-            }
-            preparedDeck = deck
         }
     }
 
     private fun startBlend(plan: TransitionPlan) {
-        val deck = preparedDeck?.takeIf { preparedPlan == plan }
-        preparedDeck = null
-        preparedPlan = null
+        val prepared = preparedDeck?.takeIf { preparedPlan == plan }
+        if (prepared != null) preparedDeck = null // Blend takes ownership before cancelling preparation.
+        discardPrepared()
         armedPlan = null
-        if (deck == null) {
+        if (prepared == null) {
             // The next track was not ready in time; the current one plays out at its own tempo.
             audio.playbackRate = 1.0
             return
         }
+        val deck = prepared.audio
         deck.volume = 0.0
         val active = WebBlend(
             plan = plan,
             deck = deck,
             outgoing = audio,
+            incomingObjectUrl = prepared.objectUrl,
+            outgoingObjectUrl = activeObjectUrl,
             outgoingInfo = queueModel.currentItem,
             incomingInfo = queueModel.next(repeat = false).currentItem?.takeIf { it.id == plan.incomingMediaId },
         )
@@ -857,10 +887,23 @@ class WebPlatformPlayer(
         )
     }
 
+    private fun incomingHasAdvanced(active: WebBlend): Boolean =
+        !active.deck.paused && !active.deck.ended && active.deck.error == null && active.deck.readyState >= 2 &&
+            active.deck.currentTime * 1_000.0 > active.plan.incomingEntryMs
+
     private fun tickBlend(active: WebBlend) {
         val plan = active.plan
         // The incoming track's own clock drives the blend: before it really starts, nothing moves.
         val elapsedMs = (active.deck.currentTime * 1_000.0 - plan.incomingEntryMs).coerceAtLeast(0.0)
+        if (active.deck.ended || active.deck.error != null ||
+            (!active.outgoing.ended && (active.outgoing.paused || active.outgoing.readyState < 2)) ||
+            (elapsedMs > 0.0 && !incomingHasAdvanced(active)) ||
+            (!active.swapped && !incomingHasAdvanced(active) &&
+                active.outgoing.currentTime * 1_000.0 > plan.startMs + LATE_TOLERANCE_MS)
+        ) {
+            abandonTransition()
+            return
+        }
         val gains = plan.gainsAt(elapsedMs.toLong())
         val userVolume = _volume.value.toDouble()
         active.outgoing.volume = (userVolume * gains.outgoing).coerceIn(0.0, 1.0)
@@ -894,6 +937,8 @@ class WebPlatformPlayer(
         active.swapped = true
         moveAudioListeners(active.outgoing, active.deck)
         audio = active.deck
+        activeObjectUrl = active.incomingObjectUrl
+        revokeActiveArtworkObjectUrl()
         queueModel = advanced
         loadedMediaId = active.plan.incomingMediaId
         playRequested = true
@@ -912,6 +957,7 @@ class WebPlatformPlayer(
         if (!active.swapped) swapToIncoming(active)
         if (blend !== active) return
         releaseDeck(active.outgoing)
+        active.outgoingObjectUrl?.let(WebDownloadStorage::revokeObjectUrl)
         audio.volume = _volume.value.toDouble()
         audio.playbackRate = 1.0
         blend = null
@@ -930,16 +976,16 @@ class WebPlatformPlayer(
             _transitionBlend.value = null
             if (active.swapped) {
                 releaseDeck(active.outgoing)
+                active.outgoingObjectUrl?.let(WebDownloadStorage::revokeObjectUrl)
             } else {
                 releaseDeck(active.deck)
+                active.incomingObjectUrl?.let(WebDownloadStorage::revokeObjectUrl)
             }
             audio.volume = _volume.value.toDouble()
         }
         audio.playbackRate = 1.0
-        if (dropPlan || active != null) {
-            armedPlan = null
-            discardPrepared()
-        }
+        if (dropPlan || active != null) armedPlan = null
+        discardPrepared()
     }
 
     /** After a queue change that keeps the current track: drop a plan for a pair that is gone. */
@@ -960,7 +1006,10 @@ class WebPlatformPlayer(
     private fun discardPrepared() {
         prepareJob?.cancel()
         prepareJob = null
-        preparedDeck?.let(::releaseDeck)
+        preparedDeck?.let { prepared ->
+            releaseDeck(prepared.audio)
+            prepared.objectUrl?.let(WebDownloadStorage::revokeObjectUrl)
+        }
         preparedDeck = null
         preparedPlan = null
     }
@@ -972,17 +1021,23 @@ class WebPlatformPlayer(
         deck.load()
     }
 
-    /** Waits for [type] on [element]; false on an `error` event instead. */
-    private suspend fun awaitMediaEvent(element: HTMLAudioElement, type: String): Boolean {
+    /** Ready state may already satisfy the request before its event listener is installed. */
+    private suspend fun awaitMediaReady(element: HTMLAudioElement, minReady: Int, type: String): Boolean {
         val outcome = CompletableDeferred<Boolean>()
-        val onEvent: (Event) -> Unit = { outcome.complete(true) }
+        val onEvent: (Event) -> Unit = {
+            if (!element.seeking && element.readyState >= minReady) outcome.complete(true)
+        }
         val onError: (Event) -> Unit = { outcome.complete(false) }
         element.addEventListener(type, onEvent)
+        element.addEventListener("seeked", onEvent)
         element.addEventListener("error", onError)
         return try {
+            if (element.error != null) return false
+            if (!element.seeking && element.readyState >= minReady) return true
             outcome.await()
         } finally {
             element.removeEventListener(type, onEvent)
+            element.removeEventListener("seeked", onEvent)
             element.removeEventListener("error", onError)
         }
     }

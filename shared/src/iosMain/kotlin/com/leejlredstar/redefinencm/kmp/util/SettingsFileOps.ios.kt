@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import platform.Foundation.NSUUID
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSOperationQueue
 import platform.darwin.NSObjectProtocol
@@ -16,6 +17,7 @@ private const val IMPORT_FAILED_NOTIFICATION = "RedefineNCMSettingsImportFailed"
 private const val REQUEST_EXPORT_NOTIFICATION = "RedefineNCMRequestSettingsExport"
 private const val EXPORT_FAILED_NOTIFICATION = "RedefineNCMSettingsExportFailed"
 private const val SETTINGS_JSON_KEY = "json"
+private const val REQUEST_KEY = "request"
 
 @Composable
 actual fun rememberImportFileLauncher(onFailed: () -> Unit, onImported: (String) -> Unit): () -> Unit {
@@ -60,11 +62,16 @@ private class IosSettingsImportSession(
     private val onImported: (String) -> Unit,
     private val onFailed: () -> Unit,
 ) {
+    private var pendingRequest: String? = null
+
     private val observer: NSObjectProtocol = NSNotificationCenter.defaultCenter.addObserverForName(
         name = IMPORTED_NOTIFICATION,
         `object` = null,
         queue = NSOperationQueue.mainQueue,
     ) { notification ->
+        val request = notification?.userInfo?.get(REQUEST_KEY) as? String
+        if (request == null || pendingRequest != request) return@addObserverForName
+        pendingRequest = null
         val json = notification?.userInfo?.get(SETTINGS_JSON_KEY) as? String
         if (json.isNullOrBlank()) onFailed() else onImported(json)
     }
@@ -73,12 +80,21 @@ private class IosSettingsImportSession(
         name = IMPORT_FAILED_NOTIFICATION,
         `object` = null,
         queue = NSOperationQueue.mainQueue,
-    ) { _ -> onFailed() }
+    ) { notification ->
+        val request = notification?.userInfo?.get(REQUEST_KEY) as? String
+        if (request != null && pendingRequest == request) {
+            pendingRequest = null
+            onFailed()
+        }
+    }
 
     fun requestImport() {
+        val request = NSUUID.UUID().UUIDString
+        pendingRequest = request
         NSNotificationCenter.defaultCenter.postNotificationName(
             aName = REQUEST_IMPORT_NOTIFICATION,
             `object` = null,
+            userInfo = mapOf(REQUEST_KEY to request),
         )
     }
 

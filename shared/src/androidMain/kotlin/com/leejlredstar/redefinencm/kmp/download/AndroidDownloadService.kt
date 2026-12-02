@@ -17,6 +17,7 @@ import com.leejlredstar.redefinencm.kmp.i18n.I18n
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import com.leejlredstar.redefinencm.kmp.util.canPostNotifications
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,6 +39,8 @@ class AndroidDownloadService : Service() {
 
     private var isForeground = false
     private var hasSeenTasks = false
+    private var observing: Job? = null
+    private var queueReady = false
 
     /** The tasks this run of the service has worked on; see [tasksOfRun]. */
     private val runTaskIds = mutableSetOf<Long>()
@@ -50,9 +53,11 @@ class AndroidDownloadService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
-        serviceScope.launch {
-            KoinPlatform.getKoin().get<PlatformSettings>().awaitLoaded()
-            downloadManager.awaitRestored()
+    }
+
+    private fun observeDownloads() {
+        if (observing?.isActive == true) return
+        observing = serviceScope.launch {
             combine(
                 downloadManager.tasks,
                 downloadManager.destructiveTaskIdsInProgress,
@@ -75,14 +80,25 @@ class AndroidDownloadService : Service() {
         // 设置快照就绪后再解析 manager 和执行命令。
         promoteToForeground(analyzeDownloadTasks(emptyList()))
         serviceScope.launch {
-            KoinPlatform.getKoin().get<PlatformSettings>().awaitLoaded()
-            downloadManager.awaitRestored()
+            try {
+                KoinPlatform.getKoin().get<PlatformSettings>().awaitLoaded()
+                check(downloadManager.awaitRestored()) { "Download queue has not been restored" }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                System.err.println("Download service startup failed: ${failure::class.simpleName}")
+                // Do not stop over a newer start command that may be retrying.
+                if (stopSelfResult(startId)) stopForegroundRemovingNotification()
+                return@launch
+            }
+            queueReady = true
             promoteToForeground(analyzeDownloadTasks(tasksOfRun(downloadManager.tasks.value, runTaskIds)))
             when (intent?.action) {
                 ACTION_PAUSE_ALL -> downloadManager.pauseAll()
                 ACTION_RESUME_ALL -> downloadManager.resumeAll()
                 ACTION_CANCEL_ALL -> downloadManager.cancelAll()
             }
+            observeDownloads()
         }
         return START_NOT_STICKY
     }
@@ -95,7 +111,7 @@ class AndroidDownloadService : Service() {
         // to promote this service again after the system has revoked its foreground allowance.
         serviceScope.cancel()
         try {
-            downloadManager.pauseAll()
+            if (queueReady) downloadManager.pauseAll()
         } catch (failure: Exception) {
             System.err.println("Could not pause timed-out downloads: ${failure::class.simpleName}")
         } finally {

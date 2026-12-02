@@ -2,6 +2,8 @@ package com.leejlredstar.redefinencm.kmp.util
 
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
 actual suspend fun scanDownloadedSongs(): DownloadScanResult = runCatching {
     scanJvmDownloadedSongs(jvmDownloadDirectory())
@@ -20,9 +22,9 @@ internal fun scanJvmDownloadedSongs(dir: File): List<DownloadedSongSnapshot> {
     check(dir.isDirectory) { strings.downloadFolderNotFolder(dir) }
     val files = dir.listFiles() ?: error(strings.downloadFolderUnreadable(dir))
     return files.asSequence()
-        .filter { it.isFile && it.length() > 0L }
+        .filter { isJvmRegularFile(it) && it.length() > 0L }
         .mapNotNull { file ->
-            val songId = file.nameWithoutExtension.toLongOrNull() ?: return@mapNotNull null
+            val songId = managedAudioSongId(file.name) ?: return@mapNotNull null
             DownloadedSongSnapshot(
                 id = songId,
                 fileName = file.name,
@@ -38,14 +40,18 @@ internal fun scanJvmDownloadedSongs(dir: File): List<DownloadedSongSnapshot> {
         .toList()
 }
 
-actual suspend fun deleteDownloadedSongFile(songId: Long): Boolean {
-    val dir = jvmDownloadDirectory()
+actual suspend fun deleteDownloadedSongFile(songId: Long): Boolean =
+    deleteJvmDownloadedSong(jvmDownloadDirectory(), songId)
+
+internal fun isJvmRegularFile(file: File): Boolean = Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)
+
+internal fun deleteJvmDownloadedSong(dir: File, songId: Long): Boolean {
     if (!dir.exists() || !dir.isDirectory) return false
     var deleted = false
     dir.listFiles()
         ?.asSequence()
-        ?.filter(File::isFile)
-        ?.filter { file -> file.name.startsWith("$songId.") }
+        ?.filter(::isJvmRegularFile)
+        ?.filter { file -> managedAudioSongId(file.name) == songId }
         ?.forEach { file -> deleted = file.delete() || deleted }
     return deleted
 }

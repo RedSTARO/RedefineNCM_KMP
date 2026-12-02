@@ -36,8 +36,8 @@ interface PlatformPlayer {
      */
     val playbackOccurrence: StateFlow<Long>
 
-    /** Changes before an explicit position jump, including system media controls. It does not
-     * select a new song; reporting uses it to exclude seek distance even after a long stall. */
+    /** Counts explicit position jumps, including system media controls. A jump does not select
+     * a new song; reporting uses the count to exclude seek distance. */
     val positionDiscontinuity: StateFlow<Long>
 
     /** The current play queue. */
@@ -165,6 +165,21 @@ internal const val PLAYBACK_PLACEHOLDER_ID_PARAM = "id"
 
 internal fun playbackPlaceholderUri(mediaId: String): String =
     "$PLAYBACK_PLACEHOLDER_SCHEME://$PLAYBACK_PLACEHOLDER_HOST?$PLAYBACK_PLACEHOLDER_ID_PARAM=$mediaId"
+
+internal data class QueueOccurrence(val number: Long, val playIndex: Int, val media: MediaInfo) {
+    fun matches(snapshot: PlayerQueueSnapshot, occurrence: Long): Boolean =
+        !snapshot.shuffleEnabled && occurrence == number && snapshot.currentIndex == playIndex &&
+            snapshot.items.getOrNull(playIndex) == media
+}
+
+internal fun PlatformPlayer.currentQueueOccurrence(): QueueOccurrence? {
+    val number = playbackOccurrence.value
+    val snapshot = queueSnapshot.value
+    val item = snapshot.items.getOrNull(snapshot.currentIndex) ?: return null
+    return QueueOccurrence(number, snapshot.currentIndex, item).takeIf {
+        it.matches(snapshot, playbackOccurrence.value)
+    }
+}
 
 data class PlayerQueueSnapshot(
     val items: List<MediaInfo> = emptyList(),

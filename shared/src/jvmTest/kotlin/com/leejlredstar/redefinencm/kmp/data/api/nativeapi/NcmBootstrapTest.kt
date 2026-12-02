@@ -133,4 +133,46 @@ class NcmBootstrapTest {
             protocol.execute(NcmEndpointMapper.map("song/url/v1", mapOf("id" to "42", "level" to "standard")), "MUSIC_U=test")
         }
     }
+    @Test
+    fun rejectedPersistedAnonymousTokenIsReplacedAndReadReplayedOnlyOnce() = runBlocking {
+        val store = Store().apply { values[NCM_ANONYMOUS_KEY] = "MUSIC_A=expired" }
+        val calls = mutableListOf<String>()
+        val wire = object : NcmWire {
+            override suspend fun request(url: String, method: HttpMethod, headers: Map<String, String>, body: ByteArray?): NcmWireResponse {
+                calls += url.substringAfter(".com/")
+                return when {
+                    url.endsWith("/api/bsr/sk/get") -> registration(body!!)
+                    url.endsWith("/xeapi/register/anonimous") -> response("""{"code":200}""", listOf("MUSIC_A=fresh"))
+                    url.endsWith("/eapi/cloudsearch/pc") -> {
+                        val cookie = headers.getValue("Cookie")
+                        if ("MUSIC_A=expired" in cookie) response("""{"code":301}""")
+                        else { assertTrue("MUSIC_A=fresh" in cookie); response("""{"code":200}""") }
+                    }
+                    else -> error("unexpected route")
+                }
+            }
+        }
+        val protocol = NcmProtocolClient(wire, store, crypto, clock = { now })
+        val search = NcmEndpointMapper.map("cloudsearch", mapOf("keywords" to "fake"))
+        assertEquals(200, protocol.execute(search, "").status)
+        assertEquals(listOf("eapi/cloudsearch/pc", "api/bsr/sk/get", "xeapi/register/anonimous", "eapi/cloudsearch/pc"), calls)
+        assertEquals("MUSIC_A=fresh", store.values[NCM_ANONYMOUS_KEY])
+    }
+
+    @Test
+    fun rejectedAnonymousWriteInvalidatesTokenButIsNeverAutomaticallySentAgain() = runBlocking {
+        val store = Store().apply { values[NCM_ANONYMOUS_KEY] = "MUSIC_A=expired" }
+        var calls = 0
+        val wire = object : NcmWire {
+            override suspend fun request(url: String, method: HttpMethod, headers: Map<String, String>, body: ByteArray?): NcmWireResponse {
+                calls++
+                assertTrue(url.endsWith("/weapi/radio/like"))
+                return response("""{"code":301}""")
+            }
+        }
+        val protocol = NcmProtocolClient(wire, store, crypto, clock = { now })
+        assertEquals(301, protocol.execute(NcmEndpointMapper.map("like", mapOf("id" to "42")), "").status)
+        assertEquals(1, calls)
+        assertEquals("", store.values[NCM_ANONYMOUS_KEY])
+    }
 }

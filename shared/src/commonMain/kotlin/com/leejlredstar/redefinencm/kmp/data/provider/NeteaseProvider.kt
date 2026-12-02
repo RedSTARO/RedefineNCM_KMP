@@ -35,35 +35,33 @@ class NeteaseProvider(
      */
     override suspend fun isAvailable(): Boolean = true
 
-    override suspend fun search(keyword: String, limit: Int, offset: Int): List<ProviderTrack> {
-        if (keyword.isBlank()) return emptyList()
+    override suspend fun search(keyword: String, limit: Int, offset: Int): List<ProviderTrack> =
+        searchPage(keyword, limit, offset).tracks
+
+    override suspend fun searchPage(keyword: String, limit: Int, offset: Int): ProviderSearchPage {
+        if (keyword.isBlank()) return ProviderSearchPage(emptyList(), null)
         // A search that matched nothing answers with code 200 and an empty song list; null means
         // the call itself failed. Flattening that to an empty list would report a dead backend as
         // "no results".
         val response = repository.search(keyword, limit = limit, offset = offset)
             ?: throw ProviderUnavailableException(id, strings.neteaseSearchFailed)
-        return response.result
-            ?.songs
-            .orEmpty()
-            .take(limit)
-            .map { it.toProviderTrack() }
+        val rows = response.result?.songs.orEmpty()
+        val total = response.result?.songCount ?: 0
+        val next = offset + rows.size
+        val hasMore = rows.isNotEmpty() && (if (total > 0) next < total else rows.size >= limit)
+        return ProviderSearchPage(rows.filter { it.id > 0 }.map { it.toProviderTrack() }, next.takeIf { hasMore })
     }
 
     override suspend fun playlistDetail(id: ProviderItemId): ProviderPlaylist? {
         val numericId = id.neteaseIdOrNull ?: return null
-        val detail = repository.getPlaylistDetail(numericId).firstOrNull()?.value?.playlist
-        val tracks = repository.getPlaylistTrackAllOnce(numericId)
-            ?.songs
-            .orEmpty()
-            .map { it.toProviderTrack() }
-
-        if (detail == null && tracks.isEmpty()) return null
+        val (detail, complete) = repository.getCompletePlaylist(numericId) ?: return null
+        val tracks = complete.songs.map { it.toProviderTrack() }
         return ProviderPlaylist(
             id = id,
-            name = detail?.name.orEmpty(),
-            coverUrl = detail?.coverImgUrl.orEmpty(),
-            description = detail?.description.orEmpty(),
-            trackCount = detail?.trackCount?.toInt() ?: tracks.size,
+            name = detail.name,
+            coverUrl = detail.coverImgUrl,
+            description = detail.description,
+            trackCount = tracks.size,
             tracks = tracks,
         )
     }

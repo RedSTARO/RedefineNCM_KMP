@@ -221,7 +221,6 @@ internal fun SettingsSwitch(
     supportingText: String? = null,
     onUpdate: (Boolean) -> Unit,
 ) {
-    var state by remember(checked) { mutableStateOf(checked) }
     val interactionSource = remember { MutableInteractionSource() }
     Surface(
         shape = rememberConnectedListItemShape(index, count, interactionSource),
@@ -231,21 +230,18 @@ internal fun SettingsSwitch(
         Row(
             modifier = Modifier
                 .toggleable(
-                    value = state,
+                    value = checked,
                     role = Role.Switch,
                     interactionSource = interactionSource,
                     indication = ripple(),
-                    onValueChange = { updated ->
-                        state = updated
-                        onUpdate(updated)
-                    },
+                    onValueChange = onUpdate,
                 )
                 .preferenceContent(supportingText),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             PreferenceText(label, supportingText, Modifier.weight(1f))
-            Switch(checked = state, onCheckedChange = null)
+            Switch(checked = checked, onCheckedChange = null)
         }
     }
 }

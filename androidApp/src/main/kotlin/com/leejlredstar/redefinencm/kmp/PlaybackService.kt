@@ -9,6 +9,7 @@ import com.leejlredstar.redefinencm.kmp.notification.createNowPlayingPendingInte
 import com.leejlredstar.redefinencm.kmp.player.AndroidMediaSessionInitializationState
 import com.leejlredstar.redefinencm.kmp.player.ExoPlayerPlatformPlayer
 import com.leejlredstar.redefinencm.kmp.player.PlatformPlayer
+import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestoreState
 import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestorer
 import com.leejlredstar.redefinencm.kmp.player.canExposeAndroidMediaSession
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
@@ -48,7 +49,9 @@ class PlaybackService : MediaSessionService() {
         initializationJob = serviceScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 get<PlatformSettings>().awaitLoaded()
-                get<PlayerStatusRestorer>().awaitRestored()
+                check(get<PlayerStatusRestorer>().awaitRestored() is PlayerStatusRestoreState.Restored) {
+                    "Playback state is not ready"
+                }
                 val platformPlayer = get<PlatformPlayer>() as ExoPlayerPlatformPlayer
                 val sessionBuilder = MediaSession.Builder(this@PlaybackService, platformPlayer.sessionPlayer.value)
                 createNowPlayingPendingIntent(this@PlaybackService, requestCode = 0x4D454449)

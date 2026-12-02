@@ -68,7 +68,9 @@ class MetadataCache(
         }
     }
 
-    internal suspend fun write(table: MetadataCacheTable, id: Long, json: String) = withContext(Dispatchers.Default) {
+    internal suspend fun write(
+        table: MetadataCacheTable, id: Long, json: String, isCurrent: () -> Boolean = { true },
+    ) = withContext(Dispatchers.Default) {
         mutex.withLock {
             val limit = budget()
             val size = json.encodeToByteArray().size.toLong()
@@ -87,6 +89,7 @@ class MetadataCache(
                 projectedBytes -= bytes
                 retainedCount -= 1
             }
+            if (!isCurrent()) return@withLock
             database.transaction {
                 evicted.forEach(::delete)
                 when (table) {

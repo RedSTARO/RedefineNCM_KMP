@@ -2,6 +2,7 @@ package com.leejlredstar.redefinencm.kmp.data
 
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import com.leejlredstar.redefinencm.kmp.data.api.NCMApi
+import com.leejlredstar.redefinencm.kmp.data.api.ApiJson
 import com.leejlredstar.redefinencm.kmp.data.db.AppDatabase
 import com.leejlredstar.redefinencm.kmp.test.testHttpClient
 import com.sun.net.httpserver.HttpServer
@@ -22,6 +23,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RepositoryUserLevelTest {
+    private val account = NcmAccountRequest(NcmAccountBinding(42, "MUSIC_U=mock")) { true }
+    private fun bound(payload: String) = ApiJson.encodeToString(BoundAccountCache(42, account.credentialKey, payload))
+    private fun payload(row: String) = ApiJson.decodeFromString<BoundAccountCache>(row).payload
     @Test
     fun cachedLevelIsEmittedBeforeValidatedNetworkLevelAndCacheIsReplaced() = runBlocking {
         val requestCount = AtomicInteger()
@@ -35,12 +39,12 @@ class RepositoryUserLevelTest {
         val database = AppDatabase(driver)
         database.cachedUserLevelQueries.upsert(
             42,
-            levelResponse(userId = 42, progress = 0.25, nowPlayCount = 25),
+            bound(levelResponse(userId = 42, progress = 0.25, nowPlayCount = 25)),
         )
         val repository = Repository(NCMApi(client), database)
 
         try {
-            val emissions = repository.getUserLevel(42).toList()
+            val emissions = repository.getUserLevel(account).toList()
 
             assertEquals(2, emissions.size)
             assertEquals(CacheThenNetworkSource.CACHE, emissions[0].source)
@@ -49,7 +53,7 @@ class RepositoryUserLevelTest {
             assertEquals(0.75, emissions[1].value.data?.progress)
             assertEquals(1, requestCount.get())
             assertTrue(
-                database.cachedUserLevelQueries.selectByUid(42).executeAsOne()
+                payload(database.cachedUserLevelQueries.selectByUid(42).executeAsOne())
                     .contains("\"progress\":0.75"),
             )
         } finally {
@@ -70,12 +74,12 @@ class RepositoryUserLevelTest {
         val driver = JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY)
         AppDatabase.Schema.create(driver)
         val database = AppDatabase(driver)
-        val invalidCached = levelResponse(userId = 99, progress = 0.1, nowPlayCount = 10)
+        val invalidCached = bound(levelResponse(userId = 99, progress = 0.1, nowPlayCount = 10))
         database.cachedUserLevelQueries.upsert(42, invalidCached)
         val repository = Repository(NCMApi(client), database)
 
         try {
-            assertEquals(emptyList(), repository.getUserLevel(42).toList())
+            assertEquals(emptyList(), repository.getUserLevel(account).toList())
             assertEquals(1, requestCount.get())
             assertEquals(
                 invalidCached,
@@ -102,7 +106,7 @@ class RepositoryUserLevelTest {
         val repository = Repository(NCMApi(client), database)
 
         try {
-            assertEquals(emptyList(), repository.getUserLevel(42).toList())
+            assertEquals(emptyList(), repository.getUserLevel(account).toList())
             assertEquals(1, requestCount.get())
             assertNull(database.cachedUserLevelQueries.selectByUid(42).executeAsOneOrNull())
         } finally {
@@ -145,10 +149,10 @@ class RepositoryUserLevelTest {
         val repository = Repository(NCMApi(client), database)
 
         try {
-            val older = async(Dispatchers.Default) { repository.getUserLevel(42).toList() }
+            val older = async(Dispatchers.Default) { repository.getUserLevel(account).toList() }
             assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
 
-            val newer = withTimeout(5_000L) { repository.refreshUserLevel(42) }
+            val newer = withTimeout(5_000L) { repository.refreshUserLevel(account) }
             assertEquals(20L, newer?.data?.nowPlayCount)
             releaseFirst.countDown()
 
@@ -157,7 +161,7 @@ class RepositoryUserLevelTest {
             assertEquals(CacheThenNetworkSource.NETWORK, olderEmissions.single().source)
             assertEquals(20L, olderEmissions.single().value.data?.nowPlayCount)
             assertTrue(
-                database.cachedUserLevelQueries.selectByUid(42).executeAsOne()
+                payload(database.cachedUserLevelQueries.selectByUid(42).executeAsOne())
                     .contains("\"nowPlayCount\":20"),
             )
         } finally {
@@ -182,8 +186,8 @@ class RepositoryUserLevelTest {
         val repository = Repository(NCMApi(client), AppDatabase(driver))
 
         try {
-            assertFailsWith<IllegalArgumentException> { repository.getUserLevel(0) }
-            assertFailsWith<IllegalArgumentException> { repository.getUserLevel(-1) }
+            assertFailsWith<IllegalArgumentException> { NcmAccountBinding(0, "MUSIC_U=mock") }
+            assertFailsWith<IllegalArgumentException> { NcmAccountBinding(-1, "MUSIC_U=mock") }
             assertEquals(0, requestCount.get())
         } finally {
             driver.close()

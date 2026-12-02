@@ -10,8 +10,9 @@ import kotlinx.serialization.json.Json
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-private const val WEB_DOWNLOAD_URI_PREFIX = "opfs://RedefineNCM/"
+internal const val WEB_DOWNLOAD_URI_PREFIX = "opfs://RedefineNCM/"
 private val webDownloadJson = Json { ignoreUnknownKeys = true }
+private val webAudioExtensions = managedAudioExtensions.joinToString("|")
 
 @Serializable
 private data class WebStoredDownload(
@@ -29,10 +30,12 @@ internal object WebDownloadStorage {
         onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
         onReadyToPublish: () -> Boolean = { true },
     ): DownloadedSongFile = suspendCancellableCoroutine { continuation ->
+        require(item.id > 0 && fileName.substringBefore('.') == item.id.toString() &&
+            fileName.substringAfter('.') in managedAudioExtensions)
         val token = newWebDownloadToken()
-        continuation.invokeOnCancellation { cancelWebDownload(token) }
         startWebDownload(
             token = token,
+            songId = item.id.toString(),
             url = secureNeteaseCdnUrl(item.url),
             fileName = fileName,
             expectedBytes = item.expectedBytes?.toString(),
@@ -51,10 +54,13 @@ internal object WebDownloadStorage {
                 continuation.resumeWithException(IllegalStateException(webStorageMessage(message)))
             },
         )
+        // Register after JS installs the controller: an already cancelled caller aborts it too.
+        continuation.invokeOnCancellation { cancelWebDownload(token) }
     }
 
     suspend fun scan(): DownloadScanResult = suspendCancellableCoroutine { continuation ->
         scanWebDownloads(
+            extensions = webAudioExtensions,
             onSuccess = success@{ payload ->
                 if (!continuation.isActive) return@success
                 val result = runCatching {
@@ -83,6 +89,7 @@ internal object WebDownloadStorage {
     suspend fun delete(songId: Long): Boolean = suspendCancellableCoroutine { continuation ->
         deleteWebDownloads(
             songId = songId.toString(),
+            extensions = webAudioExtensions,
             onSuccess = success@{ deleted ->
                 if (continuation.isActive) continuation.resume(deleted)
             },
@@ -92,6 +99,11 @@ internal object WebDownloadStorage {
                 }
             },
         )
+    }
+
+    suspend fun localAudioUri(songId: Long): String? {
+        DownloadedSongsCache.ensureInitialized()
+        return DownloadedSongsCache.snapshot()[songId]?.uri?.takeIf { it.startsWith(WEB_DOWNLOAD_URI_PREFIX) }
     }
 
     /** Resolve a persisted OPFS URI into a temporary URL consumable by HTMLAudioElement. */
@@ -105,7 +117,9 @@ internal object WebDownloadStorage {
                         objectUrl?.let(::revokeObjectUrl)
                         return@success
                     }
-                    continuation.resume(objectUrl)
+                    continuation.resume(objectUrl, onCancellation = { _, url, _ ->
+                        url?.let(::revokeObjectUrl)
+                    })
                 },
                 onError = failure@{ message ->
                     if (continuation.isActive) {
@@ -144,6 +158,7 @@ private fun newWebDownloadToken(): String = js(
 
 private fun startWebDownload(
     token: String,
+    songId: String,
     url: String,
     fileName: String,
     expectedBytes: String?,
@@ -164,31 +179,44 @@ private fun startWebDownload(
             const root = await navigator.storage.getDirectory();
             const directory = await root.getDirectoryHandle("RedefineNCM", { create: true });
 
-            let finalFileExisted = false;
-            try {
-                const existingHandle = await directory.getFileHandle(fileName);
-                finalFileExisted = true;
-                const existing = await existingHandle.getFile();
-                const expected = expectedBytes && Number(expectedBytes) > 0 ? Number(expectedBytes) : null;
-                if (existing.size > 0 && (expected === null || existing.size === expected)) {
-                    onProgress(existing.size.toString(), existing.size.toString());
-                    if (controller.signal.aborted || !onReadyToPublish()) {
-                        throw new Error("redefinencm:download-cancelled");
-                    }
-                    onComplete(fileName, "opfs://RedefineNCM/" + encodeURIComponent(fileName));
-                    return;
-                }
-                // Keep the old audio until a complete replacement commits successfully.
-            } catch (error) {
-                if (error?.name !== "NotFoundError") throw error;
+            // All tabs share this lock, including deletion. Never fall back to an unlocked
+            // read/create/rollback transaction: the final name could then belong to another tab.
+            const locks = navigator.locks;
+            if (!locks?.request) throw new Error("redefinencm:download-needs-opfs");
+            const lockName = "RedefineNCM:download:" + songId;
+            const withLock = (action) => locks.request(lockName, {signal: controller.signal}, action);
+            const ensureActive = () => {
+                if (controller.signal.aborted) throw new Error("redefinencm:download-cancelled");
+            };
+            const claim = () => {
+                ensureActive();
+                if (!onReadyToPublish()) throw new Error("redefinencm:download-cancelled");
+            };
+            const expected = expectedBytes && Number(expectedBytes) > 0 ? Number(expectedBytes) : null;
+            const publishedUri = "opfs://RedefineNCM/" + encodeURIComponent(fileName);
+            const readFinal = async () => {
+                try { return await (await directory.getFileHandle(fileName)).getFile(); }
+                catch (error) { if (error?.name === "NotFoundError") return null; throw error; }
+            };
+            const reusable = file => file?.size > 0 && (expected === null || file.size === expected);
+            const existing = await withLock(async () => {
+                const file = await readFinal();
+                if (!reusable(file)) return null;
+                claim();
+                return file;
+            });
+            if (existing) {
+                onProgress(existing.size.toString(), existing.size.toString());
+                onComplete(fileName, publishedUri);
+                return;
             }
 
-            const partialName = fileName + ".part";
+            ensureActive();
+            const partialName = "." + fileName + "." + token + ".part";
             const partialHandle = await directory.getFileHandle(partialName, { create: true });
             let writable = null;
-            let finalFileCreated = false;
-            let published = false;
             try {
+                ensureActive();
                 const response = await fetch(url, { signal: controller.signal, credentials: "omit" });
                 if (response.status !== 200) throw new Error("redefinencm:http:" + response.status);
                 const headerLength = response.headers.get("content-length");
@@ -203,6 +231,7 @@ private fun startWebDownload(
                     while (true) {
                         const { done, value } = await reader.read();
                         if (done) break;
+                        ensureActive();
                         await writable.write(value);
                         downloaded += value.byteLength;
                         onProgress(downloaded.toString(), total);
@@ -227,30 +256,37 @@ private fun startWebDownload(
 
                 const completedPart = await partialHandle.getFile();
                 onProgress(completedPart.size.toString(), completedPart.size.toString());
-                if (controller.signal.aborted || !onReadyToPublish()) {
-                    throw new Error("redefinencm:download-cancelled");
-                }
-                const finalHandle = await directory.getFileHandle(fileName, { create: true });
-                finalFileCreated = !finalFileExisted;
-                const finalWriter = await finalHandle.createWritable();
-                try {
-                    await finalWriter.write(completedPart);
-                    if (controller.signal.aborted) throw new Error("redefinencm:download-cancelled");
-                    await finalWriter.close();
-                    published = true;
-                } catch (error) {
-                    await finalWriter.abort?.();
-                    throw error;
-                }
+                const publishedBytes = await withLock(async () => {
+                    const current = await readFinal();
+                    claim();
+                    // A newer tab may have published while this tab fetched. Reuse identical
+                    // expected length without replacing it. Otherwise preserve it until close.
+                    if (reusable(current)) return current.size;
+                    let created = false;
+                    let finalWriter = null;
+                    try {
+                        const finalHandle = await directory.getFileHandle(fileName, { create: true });
+                        created = current === null;
+                        ensureActive();
+                        finalWriter = await finalHandle.createWritable();
+                        await finalWriter.write(completedPart);
+                        ensureActive();
+                        // Once close starts it may commit even if the caller cancels: it is then
+                        // published, not rollback material. A later operation gets the lock next.
+                        await finalWriter.close();
+                    } catch (error) {
+                        if (finalWriter) await finalWriter.abort().catch(() => {});
+                        if (created) await directory.removeEntry(fileName).catch(() => {});
+                        throw error;
+                    }
+                    return completedPart.size;
+                });
+                onProgress(publishedBytes.toString(), total || publishedBytes.toString());
+                onComplete(fileName, publishedUri);
+            } finally {
+                controller.abort(); // cancels a still-open response on write/quota failures
+                if (writable) await writable.abort().catch(() => {});
                 await directory.removeEntry(partialName).catch(() => {});
-                const completed = await finalHandle.getFile();
-                onProgress(completed.size.toString(), total || completed.size.toString());
-                onComplete(fileName, "opfs://RedefineNCM/" + encodeURIComponent(fileName));
-            } catch (error) {
-                if (writable) await writable.abort?.();
-                await directory.removeEntry(partialName).catch(() => {});
-                if (finalFileCreated && !published) await directory.removeEntry(fileName).catch(() => {});
-                throw error;
             }
         })().catch(error => {
             const message = error?.name === "AbortError"
@@ -266,6 +302,7 @@ private fun cancelWebDownload(token: String): Unit = js(
 )
 
 private fun scanWebDownloads(
+    extensions: String,
     onSuccess: (String) -> Unit,
     onError: (String) -> Unit,
 ): Unit = js(
@@ -286,12 +323,10 @@ private fun scanWebDownloads(
                 throw error;
             }
             const files = [];
+            const audioPattern = new RegExp("^([1-9][0-9]{0,18})\\.(?:" + extensions + ")$", "i");
             for await (const [name, handle] of directory.entries()) {
-                if (handle.kind !== "file" || name.endsWith(".part")) continue;
-                // Audio files use exactly `<songId>.<extension>`. Lyric/artwork sidecars add a
-                // second name segment and must never become fake downloaded-song rows.
-                const match = /^(\d+)\.[^.]+$/.exec(name);
-                if (!match) continue;
+                const match = handle.kind === "file" && audioPattern.exec(name);
+                if (!match || BigInt(match[1]) > 9223372036854775807n) continue;
                 let file;
                 try {
                     file = await handle.getFile();
@@ -310,7 +345,7 @@ private fun scanWebDownloads(
                     lastModifiedEpochMillis: file.lastModified.toString(),
                 });
             }
-            files.sort((left, right) => Number(left.id) - Number(right.id));
+            files.sort((left, right) => left.id.length - right.id.length || left.id.localeCompare(right.id) || left.fileName.localeCompare(right.fileName));
             onSuccess(JSON.stringify(files));
         })().catch(error => onError(((error instanceof TypeError && /createWritable/.test(error?.message || "")) ? "redefinencm:download-needs-opfs" : error?.name === "QuotaExceededError" ? "redefinencm:storage-full" : (error?.name === "SecurityError" || error?.name === "NotAllowedError") ? "redefinencm:storage-denied" : (error instanceof TypeError && /fetch|network|load failed/i.test(error?.message || "")) ? "redefinencm:network-failed" : (error?.message || String(error)))));
     }""",
@@ -318,6 +353,7 @@ private fun scanWebDownloads(
 
 private fun deleteWebDownloads(
     songId: String,
+    extensions: String,
     onSuccess: (Boolean) -> Unit,
     onError: (String) -> Unit,
 ): Unit = js(
@@ -337,14 +373,18 @@ private fun deleteWebDownloads(
                 }
                 throw error;
             }
-            let deleted = false;
-            for await (const name of directory.keys()) {
-                if (name.startsWith(songId + ".")) {
-                    // Removed meanwhile by another tab or an earlier operation: already gone.
-                    await directory.removeEntry(name).catch(error => { if (error?.name !== "NotFoundError") throw error; });
-                    deleted = true;
+            const locks = navigator.locks;
+            if (!locks?.request) throw new Error("redefinencm:download-needs-opfs");
+            const deleted = await locks.request("RedefineNCM:download:" + songId, async () => {
+                const audioPattern = new RegExp("^" + songId + "\\.(?:" + extensions + ")$", "i");
+                let removed = false;
+                for await (const [name, handle] of directory.entries()) {
+                    if (handle.kind !== "file" || !audioPattern.test(name)) continue;
+                    try { await directory.removeEntry(name); removed = true; }
+                    catch (error) { if (error?.name !== "NotFoundError") throw error; }
                 }
-            }
+                return removed;
+            });
             onSuccess(deleted);
         })().catch(error => onError(((error instanceof TypeError && /createWritable/.test(error?.message || "")) ? "redefinencm:download-needs-opfs" : error?.name === "QuotaExceededError" ? "redefinencm:storage-full" : (error?.name === "SecurityError" || error?.name === "NotAllowedError") ? "redefinencm:storage-denied" : (error instanceof TypeError && /fetch|network|load failed/i.test(error?.message || "")) ? "redefinencm:network-failed" : (error?.message || String(error)))));
     }""",
@@ -369,8 +409,9 @@ private fun createWebDownloadObjectUrl(
             const root = await navigator.storage.getDirectory();
             const directory = await root.getDirectoryHandle("RedefineNCM");
             const handle = await directory.getFileHandle(fileName);
-            onSuccess(URL.createObjectURL(await handle.getFile()));
-        })().catch(error => onError(((error instanceof TypeError && /createWritable/.test(error?.message || "")) ? "redefinencm:download-needs-opfs" : error?.name === "QuotaExceededError" ? "redefinencm:storage-full" : (error?.name === "SecurityError" || error?.name === "NotAllowedError") ? "redefinencm:storage-denied" : (error instanceof TypeError && /fetch|network|load failed/i.test(error?.message || "")) ? "redefinencm:network-failed" : (error?.message || String(error)))));
+            const file = await handle.getFile();
+            onSuccess(file.size ? URL.createObjectURL(file) : null);
+        })().catch(error => error?.name === "NotFoundError" ? onSuccess(null) : onError(((error instanceof TypeError && /createWritable/.test(error?.message || "")) ? "redefinencm:download-needs-opfs" : error?.name === "QuotaExceededError" ? "redefinencm:storage-full" : (error?.name === "SecurityError" || error?.name === "NotAllowedError") ? "redefinencm:storage-denied" : (error instanceof TypeError && /fetch|network|load failed/i.test(error?.message || "")) ? "redefinencm:network-failed" : (error?.message || String(error)))));
     }""",
 )
 

@@ -183,6 +183,29 @@ class TransitionPlannerTest {
     }
 
     @Test
+    fun crossfadeFitsOnlyTheTimeRemainingAfterALateEntry() {
+        val late = analysis("in", 35_000, headAudibleFrom = 34_000)
+        val p = assertNotNull(plan(analysis("out", 200_000), late, inDuration = 35_000).plan)
+        assertEquals(late.head?.energy?.firstAudibleMs(), p.incomingEntryMs)
+        assertEquals(35_000L - p.incomingEntryMs, p.overlapMs)
+        val tooLate = analysis("in", 35_000, headAudibleFrom = 34_950)
+        assertNull(plan(analysis("out", 200_000), tooLate, inDuration = 35_000).plan)
+    }
+
+    @Test
+    fun silenceAndTripleMeterNeverSetABeatTimedEntry() {
+        val out = analysis("out", 200_000, tailGrid = grid(120.0, 155_000.0))
+        val silence = analysis("in", 180_000, headGrid = grid(120.0, 400.0), headAudibleFrom = 180_000)
+        val triple = analysis("in", 180_000, headGrid = grid(120.0, 400.0).copy(beatsPerBar = 3))
+        for (incoming in listOf(silence, triple)) {
+            val p = assertNotNull(plan(out, incoming).plan)
+            assertEquals(TransitionKind.CROSSFADE, p.kind)
+            assertEquals(0L, p.incomingEntryMs)
+            assertNull(p.incomingBeat)
+        }
+    }
+
+    @Test
     fun aContinuousAlbumIsLeftGapless() {
         val out = analysis("out", 200_000L)
         val inc = analysis("in", 180_000L)

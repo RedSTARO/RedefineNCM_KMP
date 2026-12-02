@@ -20,12 +20,16 @@ object AudioFingerprint {
 
     private const val REQUIRED_SAMPLE_COUNT: Int = 24_000
 
-    fun generate(samples: FloatArray): String {
+    fun generate(samples: FloatArray): String = generate(samples) {}
+
+    internal fun generate(samples: FloatArray, checkCancelled: () -> Unit): String {
+        checkCancelled()
         require(samples.size == REQUIRED_SAMPLE_COUNT) {
             "Audio fingerprint requires exactly $REQUIRED_SAMPLE_COUNT samples, got ${samples.size}"
         }
 
-        val peaks = FingerprintExtractor.extract(samples)
+        val peaks = FingerprintExtractor.extract(samples, checkCancelled)
+        checkCancelled()
         val raw = AudioFingerprintCodec.buildRawFingerprint(
             durationSeconds = samples.size.toFloat() / SAMPLE_RATE_HZ,
             peaks = peaks,
@@ -74,13 +78,14 @@ internal object FingerprintExtractor {
         reversed
     }
 
-    fun extract(samples: FloatArray): List<FingerprintPeak> {
-        val featureMatrix = buildFeatureMatrix(samples)
+    fun extract(samples: FloatArray, checkCancelled: () -> Unit = {}): List<FingerprintPeak> {
+        val featureMatrix = buildFeatureMatrix(samples, checkCancelled)
         val frameCount = featureMatrix.firstOrNull()?.size ?: 0
         if (frameCount < MINIMUM_FRAME_COUNT) return emptyList()
 
         val candidates = ArrayList<FingerprintPeak>()
         for (frequency in 0 until BAND_BIN_COUNT) {
+            checkCancelled()
             val row = featureMatrix[frequency]
             for (time in 0 until frameCount) {
                 if (hasGreaterInNeighborhood(
@@ -108,6 +113,7 @@ internal object FingerprintExtractor {
 
         val peaks = ArrayList<FingerprintPeak>()
         for (peak in candidates) {
+            checkCancelled()
             if (hasGreaterInNeighborhood(
                 matrix = featureMatrix,
                 frequency = peak.frequencyBin,
@@ -121,7 +127,7 @@ internal object FingerprintExtractor {
         return peaks
     }
 
-    private fun buildFeatureMatrix(samples: FloatArray): Array<FloatArray> {
+    private fun buildFeatureMatrix(samples: FloatArray, checkCancelled: () -> Unit): Array<FloatArray> {
         if (samples.size < WINDOW_SIZE) return emptyArray()
 
         val frameCount = ((samples.size - WINDOW_SIZE) / HOP_SIZE) + 1
@@ -131,6 +137,7 @@ internal object FingerprintExtractor {
         var sum = 0.0
 
         for (frame in 0 until frameCount) {
+            checkCancelled()
             val start = frame * HOP_SIZE
             for (index in 0 until WINDOW_SIZE) {
                 val target = bitReversedIndices[index]

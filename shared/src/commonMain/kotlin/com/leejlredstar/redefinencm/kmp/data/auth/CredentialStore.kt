@@ -1,10 +1,14 @@
 package com.leejlredstar.redefinencm.kmp.data.auth
 
 import com.leejlredstar.redefinencm.kmp.data.provider.MusicProviderId
+import com.leejlredstar.redefinencm.kmp.data.NcmCatalogRequest
+import com.leejlredstar.redefinencm.kmp.data.ncmCredentialKey
+import com.leejlredstar.redefinencm.kmp.di.DEFAULT_NCM_SERVER
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import com.leejlredstar.redefinencm.kmp.util.SettingKeys
-import com.leejlredstar.redefinencm.kmp.util.getStringAsync
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
@@ -45,6 +49,10 @@ interface ProviderCredentialSlot {
      */
     suspend fun replace(expected: String, credential: String): Result<Boolean>
 
+    /** Check the condition at the point a durable write can begin, not before waiting in a queue. */
+    suspend fun writeIf(credential: String, allowed: () -> Boolean): Result<Boolean> =
+        if (allowed()) write(credential).map { true } else Result.success(false)
+
     suspend fun clear(): Result<Unit> = write("")
 
     /**
@@ -75,20 +83,102 @@ abstract class SettingsCredentialSlot(
 
     /** Null until the stored value has been read once. */
     private val current = MutableStateFlow<String?>(null)
+    internal val enabledChanges = MutableStateFlow(0L)
 
-    override suspend fun read(): String = settings.getStringAsync(key, "")
+    @kotlin.concurrent.Volatile
+    private var generation = 0L
 
-    override suspend fun write(credential: String): Result<Unit> = writes.withLock {
+    internal suspend fun captureLoginGuard(setting: ProviderServerSetting?, enabled: ProviderEnabledSetting?): (() -> Boolean)? =
+        readWith { _, version ->
+            fun active() = enabled == null || settings.getBoolean(enabled.key, enabled.default)
+            if (!active()) return@readWith null
+            val address = setting?.let { settings.getString(it.key, it.default) }
+            val guard: () -> Boolean = {
+                generation == version && active() && (setting == null || settings.getString(setting.key, setting.default) == address)
+            }
+            guard
+        }
+
+    // The observable value and the locked read both exclude provisional settings-cache writes.
+    override suspend fun read(): String = readWith { credential, _ -> credential }
+
+    internal suspend fun <T> readWith(block: (String, Long) -> T): T = writes.withLock {
         settings.awaitLoaded()
-        persist(credential).onSuccess { current.value = credential }
+        block(trustedCredential(settings.getString(key, "")), generation)
+    }
+
+    /** Applies transport binding without mutating the durable preference. */
+    protected open fun trustedCredential(stored: String): String = stored
+
+    override suspend fun write(credential: String): Result<Unit> = writeIf(credential) { true }.map { Unit }
+
+    override suspend fun writeIf(credential: String, allowed: () -> Boolean): Result<Boolean> = writes.withLock {
+        settings.awaitLoaded()
+        currentCoroutineContext().ensureActive()
+        if (!allowed()) return@withLock Result.success(false)
+        withContext(NonCancellable) { persistAndPublish(credential, newIntent = true).map { true } }
     }
 
     override suspend fun replace(expected: String, credential: String): Result<Boolean> =
+        replaceIf(expected, credential) { true }
+
+    internal suspend fun replaceIf(expected: String, credential: String, allowed: (Long) -> Boolean): Result<Boolean> =
         writes.withLock {
             settings.awaitLoaded()
-            if (settings.getString(key, "") != expected) return@withLock Result.success(false)
-            persist(credential).onSuccess { current.value = credential }.map { true }
+            currentCoroutineContext().ensureActive()
+            if (settings.getString(key, "") != expected || !allowed(generation)) return@withLock Result.success(false)
+            withContext(NonCancellable) { persistAndPublish(credential, newIntent = false).map { true } }
         }
+
+    private suspend fun persistAndPublish(credential: String, newIntent: Boolean): Result<Unit> =
+        persist(credential).onSuccess {
+            if (newIntent) generation++
+            current.value = credential
+        }
+
+    /** Clear and flush the old credential *before* publishing an address with a different origin.
+     * If writing the address fails, leave the old credential cleared rather than reviving it. */
+    internal suspend fun saveServer(serverKey: String, default: String, address: String): Result<Unit> = writes.withLock {
+        settings.awaitLoaded()
+        currentCoroutineContext().ensureActive()
+        val previous = settings.getString(serverKey, default)
+        withContext(NonCancellable) {
+            runCatching {
+                if (serverOrigin(previous) != serverOrigin(address)) {
+                    persistAndPublish("", newIntent = true).getOrThrow()
+                }
+                try {
+                    settings.setString(serverKey, address)
+                    settings.flush()
+                } catch (failure: Exception) {
+                    runCatching { settings.setString(serverKey, previous); settings.flush() }
+                    throw failure
+                }
+                if (previous != address) generation++
+            }
+        }
+    }
+
+    internal suspend fun setEnabled(key: String, default: Boolean, enabled: Boolean): Result<Unit> = writes.withLock {
+        settings.awaitLoaded()
+        currentCoroutineContext().ensureActive()
+        val previous = settings.getBoolean(key, default)
+        if (previous == enabled) return@withLock Result.success(Unit)
+        withContext(NonCancellable) {
+            runCatching {
+                try {
+                    settings.setBoolean(key, enabled)
+                    settings.flush()
+                } catch (failure: Exception) {
+                    runCatching { settings.setBoolean(key, previous); settings.flush() }
+                    throw failure
+                }
+                generation++
+                enabledChanges.value++
+                Unit
+            }
+        }
+    }
 
     override fun credentialUpdates(): Flow<String> = flow {
         if (current.value == null) {
@@ -96,6 +186,17 @@ abstract class SettingsCredentialSlot(
             current.compareAndSet(null, read())
         }
         emitAll(current.filterNotNull())
+    }
+
+    internal fun isSnapshotCurrent(credential: String, version: Long): Boolean =
+        generation == version && trustedCredential(settings.getString(key, "")) == credential
+
+    protected suspend fun compareAndRun(expected: String, version: Long, action: suspend () -> Unit): Boolean = writes.withLock {
+        settings.awaitLoaded()
+        currentCoroutineContext().ensureActive()
+        if (!isSnapshotCurrent(expected, version)) return@withLock false
+        action()
+        true
     }
 
     /** Stores [credential] and applies the provider's change rules; runs under the write lock. */
@@ -127,18 +228,71 @@ class CredentialStore(slots: List<ProviderCredentialSlot>) {
  */
 class NeteaseCredentialSlot(
     settings: PlatformSettings,
+    internal val webStartupServer: String? = null,
     private val onChanged: () -> Unit,
 ) : SettingsCredentialSlot(settings, SettingKeys.COOKIE) {
     override val provider: MusicProviderId = MusicProviderId.NETEASE
+
+    private fun webCredentialMarker(cookie: String): String? {
+        val origin = webStartupServer?.let(::serverOrigin) ?: return null
+        return "${origin.scheme}|${origin.host}|${origin.port}|${ncmCredentialKey(cookie)}"
+    }
+
+    private fun isWebStartupOriginCurrent(): Boolean = webStartupServer?.let(::serverOrigin)?.let { startup ->
+        startup == serverOrigin(settings.getString(SettingKeys.SERVER, DEFAULT_NCM_SERVER))
+    } == true
+
+    private fun isTrustedForWeb(cookie: String): Boolean {
+        if (webStartupServer == null || cookie.isBlank()) return true
+        if (!isWebStartupOriginCurrent()) return false
+        val marker = settings.getString(SettingKeys.WEB_NCM_COOKIE_ORIGIN, "")
+        // Legacy installs have no marker until their first successful credential/target write.
+        // Afterward an interrupted write or a write from a different Web tab fails closed.
+        return marker.isEmpty() || marker == webCredentialMarker(cookie)
+    }
+
+    override fun trustedCredential(stored: String): String = stored.takeIf(::isTrustedForWeb).orEmpty()
+
+    internal suspend fun catalogRequest(): NcmCatalogRequest = readWith { stored, version ->
+        val uid = settings.getLong(SettingKeys.UID, 0)
+        val key = ncmCredentialKey(stored)
+        fun boundUid(): Long = settings.getLong(SettingKeys.UID, 0).takeIf {
+            it > 0 && key.isNotEmpty() && settings.getString(SettingKeys.UID_CREDENTIAL_KEY, "") == key
+        } ?: 0
+        val bound = boundUid()
+        NcmCatalogRequest(bound, stored.takeIf { bound > 0 }.orEmpty()) {
+            isSnapshotCurrent(stored, version) && settings.getLong(SettingKeys.UID, 0) == uid && boundUid() == bound
+        }
+    }
+
+    internal suspend fun updateUidBinding(expectedCookie: String, version: Long, uid: Long, credentialKey: String): Boolean =
+        compareAndRun(expectedCookie, version) {
+            // Publish UID last. A partial write cannot pair a new credential with an old UID.
+            settings.setLong(SettingKeys.UID, 0L)
+            settings.setLong(SettingKeys.UID_COOKIE_FINGERPRINT, 0L)
+            settings.setString(SettingKeys.UID_CREDENTIAL_KEY, credentialKey)
+            settings.setLong(SettingKeys.UID, uid)
+            settings.flush()
+        }
 
     override suspend fun persist(credential: String): Result<Unit> {
         val previousCookie = settings.getString(SettingKeys.COOKIE, "")
         val previousUid = settings.getLong(SettingKeys.UID, 0L)
         val previousFingerprint = settings.getLong(SettingKeys.UID_COOKIE_FINGERPRINT, 0L)
+        val previousCredentialKey = settings.getString(SettingKeys.UID_CREDENTIAL_KEY, "")
+        val previousWebMarker = if (webStartupServer != null) settings.getString(SettingKeys.WEB_NCM_COOKIE_ORIGIN, "") else ""
+        if (credential.isNotEmpty() && webStartupServer != null && !isWebStartupOriginCurrent()) {
+            return Result.failure(IllegalStateException("NetEase API server origin changed"))
+        }
         return withContext(NonCancellable) {
             try {
                 settings.setLong(SettingKeys.UID, 0L)
                 settings.setLong(SettingKeys.UID_COOKIE_FINGERPRINT, 0L)
+                settings.setString(SettingKeys.UID_CREDENTIAL_KEY, "")
+                if (webStartupServer != null) {
+                    check(credential.isEmpty() || isWebStartupOriginCurrent()) { "NetEase API server origin changed" }
+                    settings.setString(SettingKeys.WEB_NCM_COOKIE_ORIGIN, webCredentialMarker(credential) ?: "invalid")
+                }
                 settings.setString(SettingKeys.COOKIE, credential)
                 settings.flush()
                 onChanged()
@@ -148,6 +302,8 @@ class NeteaseCredentialSlot(
                 // commit cannot leave requests using an unpersisted credential.
                 settings.setLong(SettingKeys.UID, previousUid)
                 settings.setLong(SettingKeys.UID_COOKIE_FINGERPRINT, previousFingerprint)
+                settings.setString(SettingKeys.UID_CREDENTIAL_KEY, previousCredentialKey)
+                if (webStartupServer != null) settings.setString(SettingKeys.WEB_NCM_COOKIE_ORIGIN, previousWebMarker)
                 settings.setString(SettingKeys.COOKIE, previousCookie)
                 runCatching { settings.flush() }
                 Result.failure(failure)
@@ -164,6 +320,20 @@ class NeteaseCredentialSlot(
 class QQCredentialSlot(settings: PlatformSettings) :
     SettingsCredentialSlot(settings, SettingKeys.QQ_COOKIE) {
     override val provider: MusicProviderId = MusicProviderId.QQ
+
+    internal suspend fun gatewaySession(authenticated: Boolean): QQGatewaySession? = readWith { credential, generation ->
+        val root = normalizeGatewayRoot(settings.getString(SettingKeys.QQ_SERVER, SettingKeys.QQ_SERVER_DEFAULT))
+        root?.takeIf { settings.getBoolean(SettingKeys.QQ_ENABLED, false) }?.let {
+            val cookie = credential.trim().takeIf { authenticated && isSignedIn(it) }.orEmpty()
+            QQGatewaySession(it, cookie, generation)
+        }
+    }
+
+    internal suspend fun replaceGatewayCredential(expected: QQGatewaySession, credential: String): Result<Boolean> =
+        replaceIf(expected.credential, credential) { generation ->
+            generation == expected.generation && settings.getBoolean(SettingKeys.QQ_ENABLED, false) &&
+                normalizeGatewayRoot(settings.getString(SettingKeys.QQ_SERVER, SettingKeys.QQ_SERVER_DEFAULT)) == expected.root
+        }
 
     /** Only a credential the gateway can use (`musicid` with `musickey`) is an account. */
     override fun isSignedIn(credential: String): Boolean = QQCredential.parse(credential) != null

@@ -5,10 +5,15 @@ import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.i18n.uiText
 import com.leejlredstar.redefinencm.kmp.util.getStringAsync
 import com.leejlredstar.redefinencm.kmp.util.getBooleanAsync
-import com.leejlredstar.redefinencm.kmp.util.getLongAsync
 import com.leejlredstar.redefinencm.kmp.data.PlayerStatus
 import com.leejlredstar.redefinencm.kmp.data.toPlayerStatus
 import com.leejlredstar.redefinencm.kmp.data.Repository
+import com.leejlredstar.redefinencm.kmp.data.CacheThenNetworkData
+import com.leejlredstar.redefinencm.kmp.data.NcmAccountBinding
+import com.leejlredstar.redefinencm.kmp.data.NcmAccountRequest
+import com.leejlredstar.redefinencm.kmp.data.ncmCredentialKey
+import com.leejlredstar.redefinencm.kmp.data.auth.NeteaseCredentialSlot
+import com.leejlredstar.redefinencm.kmp.data.auth.QQCredentialSlot
 import com.leejlredstar.redefinencm.kmp.data.api.HttpClientFactory
 import com.leejlredstar.redefinencm.kmp.data.api.dto.*
 import com.leejlredstar.redefinencm.kmp.data.provider.LibraryAggregationMode
@@ -29,7 +34,6 @@ import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestoreState
 import com.leejlredstar.redefinencm.kmp.player.playbackCredentialKey
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import com.leejlredstar.redefinencm.kmp.util.SettingKeys
-import com.leejlredstar.redefinencm.kmp.util.cookieFingerprint
 import com.leejlredstar.redefinencm.kmp.util.currentReleaseVersion
 import com.leejlredstar.redefinencm.kmp.util.fetchLatestReleaseTag
 import com.leejlredstar.redefinencm.kmp.util.isNewerReleaseVersion
@@ -38,14 +42,8 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-internal fun accountCookieFingerprint(cookie: String): Long = cookieFingerprint(cookie)
-
-internal fun isCachedAccountIdentityValid(
-    cookie: String,
-    uid: Long,
-    fingerprint: Long,
-): Boolean =
-    cookie.isNotBlank() && uid != 0L && fingerprint == accountCookieFingerprint(cookie)
+internal fun isCachedAccountIdentityValid(cookie: String, uid: Long, credentialKey: String): Boolean =
+    uid > 0 && credentialKey.isNotEmpty() && credentialKey == ncmCredentialKey(cookie)
 
 /** What asking the service "who is signed in" came back with. */
 internal sealed interface AccountLookup {
@@ -70,8 +68,9 @@ internal sealed interface AccountLookup {
 internal fun classifyAccountLookup(cookie: String, response: UserAccount?): AccountLookup {
     val uid = response?.takeIf { it.code == ACCOUNT_LOOKUP_OK }?.account?.id ?: 0L
     return when {
-        uid != 0L -> AccountLookup.SignedIn(uid)
         cookie.isBlank() -> AccountLookup.SignedOut
+        uid > 0L -> AccountLookup.SignedIn(uid)
+        uid < 0L -> AccountLookup.Unreachable
         response == null -> AccountLookup.Unreachable
         response.code == ACCOUNT_LOOKUP_OK || response.code == ACCOUNT_LOOKUP_NEEDS_SIGN_IN -> AccountLookup.Expired
         else -> AccountLookup.Unreachable
@@ -119,13 +118,13 @@ internal data class SearchCursor(
     val hasMore: Boolean get() = !exhausted
 
     companion object {
-        fun after(requestedOffset: Int, results: ProviderSearchResults, pageSize: Int): SearchCursor =
+        fun after(requestedOffset: Int, results: ProviderSearchResults): SearchCursor =
             if (results.failed) {
                 SearchCursor(nextOffset = requestedOffset, exhausted = false, failed = true)
             } else {
                 SearchCursor(
-                    nextOffset = requestedOffset + pageSize,
-                    exhausted = results.tracks.size < pageSize,
+                    nextOffset = results.nextOffset ?: requestedOffset,
+                    exhausted = results.nextOffset == null || results.nextOffset <= requestedOffset,
                     failed = false,
                 )
             }
@@ -145,6 +144,8 @@ class MainViewModel(
     private val playbackReportingCoordinator: PlaybackReportingCoordinator,
     private val playerStatusRestorer: PlayerStatusRestorer,
     private val providers: MusicProviderRegistry,
+    private val credentialSlot: NeteaseCredentialSlot,
+    private val qqCredentialSlot: QQCredentialSlot,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val accountCredentialKey = MutableStateFlow<Long?>(null)
@@ -158,6 +159,11 @@ class MainViewModel(
     // ── User ──
     private val _uid = MutableStateFlow(0L)
     val uid: StateFlow<Long> = _uid.asStateFlow()
+    private val _accountBinding = MutableStateFlow<NcmAccountBinding?>(null)
+    internal val accountBinding = _accountBinding.asStateFlow()
+
+    internal fun isAccountCurrent(binding: NcmAccountBinding): Boolean =
+        _accountBinding.value === binding && credentialSlot.isSnapshotCurrent(binding.cookie, binding.credentialVersion)
 
     val userDetail = MutableStateFlow<UserDetail?>(null)
     val userLevel = MutableStateFlow<UserLevelResponse?>(null)
@@ -252,9 +258,14 @@ class MainViewModel(
             historyMutex.withLock { searchHistory.value = storedSearchHistory() }
         }
         loadAccount(
-            clearPersistedAccount = false,
+            credentialChanged = false,
             claimVipGrowthPointsOnSuccess = true,
         )
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            qqCredentialSlot.enabledChanges.drop(1).collect {
+                searchSubmittedQuery.value?.let { query -> startSearch(query, recordHistory = false) }
+            }
+        }
         observePlayerStatusRestoration()
         downloadManager.syncWithLocalLibrary()
         initPlayerStatusAutosave()
@@ -267,7 +278,7 @@ class MainViewModel(
             playbackReportingCoordinator.verificationEvents.collect { event ->
                 if (
                     !shouldApplyPlaybackVerification(
-                        currentUid = _uid.value,
+                        currentUid = _accountBinding.value?.takeIf(::isAccountCurrent)?.uid ?: 0L,
                         currentCredentialKey = accountCredentialKey.value,
                         lastAppliedGeneration = lastAppliedPlaybackVerification[event.credentialKey],
                         event = event,
@@ -319,25 +330,21 @@ class MainViewModel(
     // ── 播放状态持久化（原版 savePlayerStatus / restorePlayerStatus）──
 
     fun savePlayerStatus() {
-        val status = buildPlayerStatus() ?: return
-        scope.launch(Dispatchers.Default) { savePlayerStatus(status) }
+        scope.launch { saveCurrentPlayerStatus() }
     }
 
-    private fun buildPlayerStatus(): PlayerStatus? {
-        val queueSnapshot = player.queueSnapshot.value
-        // Before/after a failed restore an empty player is not evidence that the user cleared it.
-        // After a successful restore, clearing must be saved or the old queue returns on restart.
-        if (queueSnapshot.items.isEmpty() && playerStatusRestorer.state.value !is PlayerStatusRestoreState.Restored) return null
-        return queueSnapshot.toPlayerStatus(
-            position = player.position.value,
-            isPlaying = player.isPlaying.value,
-        )
-    }
-
-    private suspend fun savePlayerStatus(status: PlayerStatus) {
+    private suspend fun saveCurrentPlayerStatus() {
         playerStatusSaveMutex.withLock {
-            if (status == lastSavedPlayerStatus) return
-            repo.savePlayerStatus(status)
+            val restored = playerStatusRestorer.state.value as? PlayerStatusRestoreState.Restored
+                ?: return
+            // Sample after entering the write lane, on the player dispatcher. An older request
+            // waiting for storage must not overwrite a newer queue with its captured snapshot.
+            val status = player.queueSnapshot.value.toPlayerStatus(
+                position = player.position.value,
+                isPlaying = player.isPlaying.value,
+            )
+            if (status == lastSavedPlayerStatus || (lastSavedPlayerStatus == null && status == restored.status)) return
+            withContext(Dispatchers.Default) { repo.savePlayerStatus(status) }
                 .onSuccess {
                     lastSavedPlayerStatus = status
                     playerStatusSaveError.value = null
@@ -348,20 +355,13 @@ class MainViewModel(
         }
     }
 
-    private suspend fun saveCurrentPlayerStatus() {
-        savePlayerStatus(buildPlayerStatus() ?: return)
-    }
-
     private fun initPlayerStatusAutosave() {
-        scope.launch(Dispatchers.Default) {
-            combine(player.queueSnapshot, player.isPlaying) { _, _ -> Unit }
-                .drop(1)
+        scope.launch {
+            combine(player.queueSnapshot, player.isPlaying, playerStatusRestorer.state) { _, _, _ -> Unit }
                 .collect { saveCurrentPlayerStatus() }
         }
-        scope.launch(Dispatchers.Default) {
+        scope.launch {
             while (isActive) {
-                // Position-only changes are checkpointed periodically. Queue, track, shuffle and
-                // play/pause changes are persisted immediately by the flow above.
                 delay(PLAYER_POSITION_CHECKPOINT_MS)
                 saveCurrentPlayerStatus()
             }
@@ -374,7 +374,6 @@ class MainViewModel(
                 when (state) {
                     PlayerStatusRestoreState.Loading -> Unit
                     is PlayerStatusRestoreState.Restored -> {
-                        lastSavedPlayerStatus = state.status
                         playerStatusLoadError.value = null
                     }
                     is PlayerStatusRestoreState.Failed -> {
@@ -385,277 +384,203 @@ class MainViewModel(
         }
     }
 
-    /** The account's UID, and whether it was read from settings rather than from the service. */
-    private data class ResolvedUid(val uid: Long, val fromSettings: Boolean)
-
-    private suspend fun resolveUid(ignorePersistedUid: Boolean, cookie: String): ResolvedUid {
-        if (!ignorePersistedUid) {
-            val cachedUid = settings.getLongAsync(SettingKeys.UID, 0L)
-            val cachedFingerprint = settings.getLongAsync(SettingKeys.UID_COOKIE_FINGERPRINT, 0L)
-            if (isCachedAccountIdentityValid(cookie, cachedUid, cachedFingerprint)) {
-                return ResolvedUid(cachedUid, fromSettings = true)
-            }
-        }
-        val uid = when (val lookup = classifyAccountLookup(cookie, repo.getUserAccount())) {
-            is AccountLookup.SignedIn -> lookup.uid
-            AccountLookup.SignedOut -> 0L
-            AccountLookup.Expired -> {
-                sessionExpired.value = true
-                0L
-            }
-            // Caught by loadAccount, which shows the account-data failure with a retry.
-            AccountLookup.Unreachable -> throw AccountLookupUnreachableException()
-        }
-        return ResolvedUid(uid, fromSettings = false)
-    }
-
-    /**
-     * A UID read from settings was stored when the user signed in, and the session behind it may
-     * have ended since (a password change, signing out on every device). Only the account
-     * service says so, and it was asked only at sign-in: endpoints that need an account answer
-     * 301, which the caches swallow, so old recommendations stayed and retrying never helped.
-     * It is asked here, in the background; only an answer that the credential belongs to nobody
-     * any more signs out. Offline, the stored account stays usable.
-     */
-    private suspend fun verifyStoredSession(generation: Long, cookie: String, storedUid: Long) {
-        if (!endsStoredSession(classifyAccountLookup(cookie, repo.getUserAccount()))) return
-        if (accountGeneration.value != generation || _uid.value != storedUid) return
-        settings.setLong(SettingKeys.UID, 0L)
-        settings.setLong(SettingKeys.UID_COOKIE_FINGERPRINT, 0L)
-        settings.flush()
-        if (accountGeneration.value != generation || _uid.value != storedUid) return
+    private fun clearAccountContent() {
+        if (_accountBinding.value != null) invalidatePlaylistView()
+        _accountBinding.value = null
         accountCredentialKey.value = null
         _uid.value = 0L
-        sessionExpired.value = true
-    }
-
-    /** Login/account changes invalidate all work started for the previous credential. */
-    private fun loadAccount(
-        clearPersistedAccount: Boolean,
-        claimVipGrowthPointsOnSuccess: Boolean = false,
-    ) {
-        cancelIntelligenceRequest()
-        val generation = accountGeneration.updateAndGet { it + 1L }
-        accountJob?.cancel()
-        if (clearPersistedAccount) {
-            accountCredentialKey.value = null
-            startupVipGrowthClaimJob?.cancel()
-            startupVipGrowthClaimJob = null
-        }
-        accountLoading.value = true
-        accountLoadError.value = null
-        sessionExpired.value = false
+        userDetail.value = null
+        userLevel.value = null
+        userPlaylists.value = emptyList()
+        userPlaylistsLoaded.value = false
+        recommendResource.value = null
+        recommendSongs.value = null
+        userDetailFromCache.value = false
+        userLevelFromCache.value = false
+        userPlaylistsFromCache.value = false
+        recommendResourceFromCache.value = false
+        recommendSongsFromCache.value = false
         userDetailLoadError.value = null
         userLevelLoadError.value = null
         userPlaylistsLoadError.value = null
         recommendResourceLoadError.value = null
         recommendSongsLoadError.value = null
-        if (clearPersistedAccount) {
-            _uid.value = 0L
-            userDetail.value = null
-            userLevel.value = null
-            userPlaylists.value = emptyList()
-            userPlaylistsLoaded.value = false
-            recommendResource.value = null
-            recommendSongs.value = null
-            userDetailFromCache.value = false
-            userLevelFromCache.value = false
-            userPlaylistsFromCache.value = false
-            recommendResourceFromCache.value = false
-            recommendSongsFromCache.value = false
-        }
-        accountJob = scope.launch(Dispatchers.Default) {
-            try {
-                settings.awaitLoaded()
-                val cookie = settings.getStringAsync(SettingKeys.COOKIE, "")
-                val credentialCookie = HttpClientFactory.cleanCookie(cookie)
-                val credentialKey = playbackCredentialKey(credentialCookie)
-                if (accountGeneration.value != generation) return@launch
-                accountCredentialKey.value = credentialKey
-                if (clearPersistedAccount) {
-                    settings.setLong(SettingKeys.UID, 0L)
-                    settings.setLong(SettingKeys.UID_COOKIE_FINGERPRINT, 0L)
-                    settings.flush()
-                    repo.clearAccountScopedCaches().getOrThrow()
-                }
+    }
 
-                val resolved = resolveUid(
-                    ignorePersistedUid = clearPersistedAccount,
-                    cookie = cookie,
-                )
-                val resolvedUid = resolved.uid
-                ensureActive()
-                if (accountGeneration.value != generation) return@launch
-                if (resolvedUid == 0L) {
-                    accountCredentialKey.value = null
-                    settings.setLong(SettingKeys.UID, 0L)
-                    settings.setLong(SettingKeys.UID_COOKIE_FINGERPRINT, 0L)
-                    settings.flush()
+    /** A durable credential change invalidates old state immediately; retry preserves bound cache. */
+    private fun loadAccount(
+        credentialChanged: Boolean,
+        claimVipGrowthPointsOnSuccess: Boolean = false,
+    ) {
+        cancelIntelligenceRequest()
+        val generation = accountGeneration.updateAndGet { it + 1 }
+        accountJob?.cancel()
+        if (credentialChanged) {
+            startupVipGrowthClaimJob?.cancel()
+            clearAccountContent()
+        }
+        accountLoading.value = true
+        accountLoadError.value = null
+        // Do not show signed-out/expiry prompts while resolving a new credential.
+        sessionExpired.value = false
+        accountJob = scope.launch {
+            try {
+                val (cookie, credentialVersion, storedBinding) = credentialSlot.readWith { credential, version ->
+                    Triple(credential, version, settings.getLong(SettingKeys.UID, 0) to settings.getString(SettingKeys.UID_CREDENTIAL_KEY, ""))
+                }
+                val (storedUid, storedKey) = storedBinding
+                val cleanedCookie = HttpClientFactory.cleanCookie(cookie)
+                val isCurrent = {
+                    accountGeneration.value == generation && credentialSlot.isSnapshotCurrent(cookie, credentialVersion)
+                }
+                if (!isCurrent()) return@launch
+                if (credentialChanged) repo.clearAccountScopedCaches()
+                if (!isCurrent()) return@launch
+                if (cleanedCookie.isBlank()) {
+                    clearAccountContent()
                     return@launch
                 }
-                settings.setLong(SettingKeys.UID, resolvedUid)
-                settings.setLong(
-                    SettingKeys.UID_COOKIE_FINGERPRINT,
-                    accountCookieFingerprint(cookie),
-                )
-                settings.flush()
-                ensureActive()
-                if (accountGeneration.value != generation) return@launch
-                _uid.value = resolvedUid
-                if (claimVipGrowthPointsOnSuccess) {
-                    scheduleStartupVipGrowthClaim(credentialCookie)
-                }
-
-                coroutineScope {
-                    if (resolved.fromSettings) {
-                        launch { verifyStoredSession(generation, cookie, resolvedUid) }
+                if (_accountBinding.value?.let { !isAccountCurrent(it) } == true) clearAccountContent()
+                val cachedUid = storedUid.takeIf { !credentialChanged && isCachedAccountIdentityValid(cookie, it, storedKey) }
+                if (cachedUid == null) {
+                    when (val lookup = classifyAccountLookup(cleanedCookie, repo.getUserAccount(cleanedCookie, isCurrent))) {
+                        is AccountLookup.SignedIn -> {
+                            if (!isCurrent() || !credentialSlot.updateUidBinding(cookie, credentialVersion, lookup.uid, ncmCredentialKey(cookie)) || !isCurrent()) return@launch
+                            val account = bindAccount(cookie, credentialVersion, lookup.uid, isCurrent)
+                            if (claimVipGrowthPointsOnSuccess) scheduleStartupVipGrowthClaim(account)
+                            collectPrivateAccount(account)
+                        }
+                        AccountLookup.Expired -> expireAccount(cookie, credentialVersion, isCurrent)
+                        AccountLookup.Unreachable -> if (isCurrent()) accountLoadError.value = UiText { it.accountDataLoadFailed }
+                        AccountLookup.SignedOut -> Unit
                     }
-                    launch {
-                        var emitted = false
-                        repo.getUserDetail(resolvedUid).collect { emission ->
-                            if (accountGeneration.value == generation && _uid.value == resolvedUid) {
-                                val detail = emission.value
-                                emitted = true
-                                userDetail.value = detail
-                                userDetailFromCache.value = emission.isFromCache
-                                userDetailLoadError.value = null
+                } else {
+                    // Show only a previously verified credential's cache while checking the session.
+                    val verified = CompletableDeferred<Boolean>()
+                    val account = bindAccount(cookie, credentialVersion, cachedUid, isCurrent) { verified.await() }
+                    coroutineScope {
+                        val privateData = launch { collectPrivateAccount(account) }
+                        val lookup = classifyAccountLookup(cleanedCookie, repo.getUserAccount(cleanedCookie, isCurrent))
+                        verified.complete(lookup is AccountLookup.SignedIn && lookup.uid == cachedUid)
+                        if (!account.isCurrent()) return@coroutineScope
+                        when (lookup) {
+                            AccountLookup.Expired -> {
+                                clearAccountContent()
+                                privateData.cancelAndJoin()
+                                expireAccount(cookie, credentialVersion, isCurrent)
                             }
-                        }
-                        if (
-                            !emitted &&
-                            accountGeneration.value == generation &&
-                            _uid.value == resolvedUid
-                        ) {
-                            userDetailLoadError.value = UiText { it.userDetailLoadFailed }
-                        }
-                    }
-                    launch {
-                        var emitted = false
-                        repo.getUserLevel(resolvedUid).collect { emission ->
-                            if (accountGeneration.value == generation && _uid.value == resolvedUid) {
-                                emitted = true
-                                userLevel.value = emission.value
-                                userLevelFromCache.value = emission.isFromCache
-                                userLevelLoadError.value = null
-                            }
-                        }
-                        if (
-                            !emitted &&
-                            accountGeneration.value == generation &&
-                            _uid.value == resolvedUid
-                        ) {
-                            userLevelLoadError.value = UiText { it.userLevelLoadFailed }
-                        }
-                    }
-                    launch {
-                        var emitted = false
-                        repo.getUserPlaylist(resolvedUid).collect { emission ->
-                            if (accountGeneration.value == generation && _uid.value == resolvedUid) {
-                                emitted = true
-                                userPlaylists.value = emission.value.playlist
-                                userPlaylistsLoaded.value = true
-                                userPlaylistsFromCache.value = emission.isFromCache
-                                userPlaylistsLoadError.value = null
-                            }
-                        }
-                        if (
-                            !emitted &&
-                            accountGeneration.value == generation &&
-                            _uid.value == resolvedUid
-                        ) {
-                            userPlaylistsLoadError.value = UiText { it.userPlaylistsLoadFailedRetry }
-                        }
-                    }
-                    launch {
-                        var emitted = false
-                        repo.getRecommendResource(
-                            uid = resolvedUid,
-                            readCache = !clearPersistedAccount,
-                        ).collect { emission ->
-                            if (accountGeneration.value == generation && _uid.value == resolvedUid) {
-                                emitted = true
-                                recommendResource.value = emission.value
-                                recommendResourceFromCache.value = emission.isFromCache
-                                recommendResourceLoadError.value = null
-                            }
-                        }
-                        if (
-                            !emitted &&
-                            accountGeneration.value == generation &&
-                            _uid.value == resolvedUid
-                        ) {
-                            recommendResourceLoadError.value = UiText { it.recommendedPlaylistsLoadFailed }
-                        }
-                    }
-                    launch {
-                        var emitted = false
-                        repo.getRecommendSongs(
-                            uid = resolvedUid,
-                            readCache = !clearPersistedAccount,
-                        ).collect { emission ->
-                            if (accountGeneration.value == generation && _uid.value == resolvedUid) {
-                                emitted = true
-                                recommendSongs.value = emission.value
-                                recommendSongsFromCache.value = emission.isFromCache
-                                recommendSongsLoadError.value = null
-                            }
-                        }
-                        if (
-                            !emitted &&
-                            accountGeneration.value == generation &&
-                            _uid.value == resolvedUid
-                        ) {
-                            recommendSongsLoadError.value = UiText { it.dailyPicksLoadFailedRetry }
+                            is AccountLookup.SignedIn -> if (lookup.uid != cachedUid) {
+                                clearAccountContent()
+                                privateData.cancelAndJoin()
+                                repo.clearAccountScopedCaches()
+                                if (!isCurrent() || !credentialSlot.updateUidBinding(cookie, credentialVersion, lookup.uid, ncmCredentialKey(cookie)) || !isCurrent()) return@coroutineScope
+                                val replacement = bindAccount(cookie, credentialVersion, lookup.uid, isCurrent)
+                                if (claimVipGrowthPointsOnSuccess) scheduleStartupVipGrowthClaim(replacement)
+                                collectPrivateAccount(replacement)
+                            } else if (claimVipGrowthPointsOnSuccess) scheduleStartupVipGrowthClaim(account)
+                            AccountLookup.Unreachable -> accountLoadError.value = UiText { it.accountDataLoadFailed }
+                            AccountLookup.SignedOut -> Unit
                         }
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (failure: Exception) {
-                if (accountGeneration.value == generation) {
-                    accountCredentialKey.value = null
-                    _uid.value = 0L
-                    userDetail.value = null
-                    userLevel.value = null
-                    userPlaylists.value = emptyList()
-                    userPlaylistsLoaded.value = false
-                    userLevelLoadError.value = null
-                    recommendResource.value = null
-                    recommendSongs.value = null
-                    userDetailFromCache.value = false
-                    userLevelFromCache.value = false
-                    userPlaylistsFromCache.value = false
-                    recommendResourceFromCache.value = false
-                    recommendSongsFromCache.value = false
-                    settings.setLong(SettingKeys.UID, 0L)
-                    settings.setLong(SettingKeys.UID_COOKIE_FINGERPRINT, 0L)
-                    runCatching { settings.flush() }
-                    accountLoadError.value = failure.message?.let(::uiText) ?: UiText { it.accountDataLoadFailed }
-                }
+            } catch (_: Exception) {
+                if (accountGeneration.value == generation) accountLoadError.value = UiText { it.accountDataLoadFailed }
             } finally {
-                if (accountGeneration.value == generation) {
-                    accountLoading.value = false
-                }
+                if (accountGeneration.value == generation) accountLoading.value = false
             }
         }
     }
 
-    private fun scheduleStartupVipGrowthClaim(credentialCookie: String) {
-        if (startupVipGrowthClaimAttempted || credentialCookie.isBlank()) return
-        startupVipGrowthClaimAttempted = true
-        startupVipGrowthClaimJob = scope.launch(Dispatchers.Default) {
-            repo.claimAllVipGrowthPoints(credentialCookie)
+    private fun bindAccount(
+        cookie: String, credentialVersion: Long, uid: Long, isCurrent: () -> Boolean, networkAllowed: suspend () -> Boolean = { true },
+    ): NcmAccountRequest {
+        val binding = _accountBinding.value?.takeIf { it.cookie == cookie && it.credentialVersion == credentialVersion && it.uid == uid }
+            ?: NcmAccountBinding(uid, cookie, credentialVersion)
+        if (_accountBinding.value !== binding) invalidatePlaylistView()
+        _accountBinding.value = binding
+        accountCredentialKey.value = playbackCredentialKey(HttpClientFactory.cleanCookie(cookie))
+        _uid.value = uid
+        return NcmAccountRequest(binding, networkAllowed) { isCurrent() && isAccountCurrent(binding) }
+    }
+
+    private suspend fun expireAccount(cookie: String, credentialVersion: Long, isCurrent: () -> Boolean) {
+        if (!isCurrent()) return
+        clearAccountContent()
+        sessionExpired.value = true
+        startupVipGrowthClaimJob?.cancel()
+        // A late 301 must never clear a different credential's durable UID binding.
+        try {
+            credentialSlot.updateUidBinding(cookie, credentialVersion, 0, "")
+        } finally {
+            if (isCurrent()) repo.clearAccountScopedCaches()
         }
     }
 
-    /** 登录、退出或换号后调用。 */
-    fun refreshAccount() {
-        loadAccount(clearPersistedAccount = true)
+    private suspend fun collectPrivateAccount(account: NcmAccountRequest) = coroutineScope {
+        suspend fun <T> collectSection(source: Flow<CacheThenNetworkData<T>>, onError: () -> Unit, accept: (T, Boolean) -> Unit) {
+            var emitted = false
+            source.collect { result ->
+                if (account.isCurrent()) {
+                    emitted = true
+                    accept(result.value, result.isFromCache)
+                }
+            }
+            if (!emitted && account.isCurrent()) onError()
+        }
+        launch {
+            collectSection(repo.getUserDetail(account), { userDetailLoadError.value = UiText { it.userDetailLoadFailed } }) { value, cached ->
+                userDetail.value = value
+                userDetailFromCache.value = cached
+                userDetailLoadError.value = null
+            }
+        }
+        launch {
+            collectSection(repo.getUserLevel(account), { userLevelLoadError.value = UiText { it.userLevelLoadFailed } }) { value, cached ->
+                userLevel.value = value
+                userLevelFromCache.value = cached
+                userLevelLoadError.value = null
+            }
+        }
+        launch {
+            collectSection(repo.getUserPlaylist(account), { userPlaylistsLoadError.value = UiText { it.userPlaylistsLoadFailedRetry } }) { value, cached ->
+                userPlaylists.value = value.playlist
+                userPlaylistsLoaded.value = true
+                userPlaylistsFromCache.value = cached
+                userPlaylistsLoadError.value = null
+            }
+        }
+        launch {
+            collectSection(repo.getRecommendResource(account), { recommendResourceLoadError.value = UiText { it.recommendedPlaylistsLoadFailed } }) { value, cached ->
+                recommendResource.value = value
+                recommendResourceFromCache.value = cached
+                recommendResourceLoadError.value = null
+            }
+        }
+        launch {
+            collectSection(repo.getRecommendSongs(account), { recommendSongsLoadError.value = UiText { it.dailyPicksLoadFailedRetry } }) { value, cached ->
+                recommendSongs.value = value
+                recommendSongsFromCache.value = cached
+                recommendSongsLoadError.value = null
+            }
+        }
     }
 
-    /** Retry account-scoped cache/network reads without clearing the persisted identity. */
+    private fun scheduleStartupVipGrowthClaim(account: NcmAccountRequest) {
+        if (startupVipGrowthClaimAttempted || !account.isCurrent()) return
+        startupVipGrowthClaimAttempted = true
+        startupVipGrowthClaimJob = scope.launch { repo.claimAllVipGrowthPoints(account.cookie, account.isCurrent) }
+    }
+
+    /** Login/account changes may come from a background credential commit. */
+    fun refreshAccount() {
+        scope.launch { loadAccount(credentialChanged = true) }
+    }
+
+    /** Retry without revoking the current credential's offline data. */
     fun retryAccountData() {
-        loadAccount(clearPersistedAccount = false)
+        loadAccount(credentialChanged = false)
     }
 
     fun startIntelligenceMode(playlistId: Long) {
@@ -741,8 +666,26 @@ class MainViewModel(
         if (!held) fetchPlaylistDetail(songlistID)
     }
 
+    private fun invalidatePlaylistView() {
+        playlistGeneration.update { it + 1 }
+        playlistJob?.cancel()
+        activePlaylistId.value = null
+        playlistDetail.value = null
+        playlistSongs.value = null
+        playlistDetailFromCache.value = false
+        playlistSongsFromCache.value = false
+        playlistDetailLoadError.value = null
+        playlistLoadError.value = null
+        playlistLoading.value = false
+    }
+
     fun fetchPlaylistDetail(songlistID: Long) {
         val generation = playlistGeneration.updateAndGet { it + 1L }
+        val binding = _accountBinding.value
+        val isCurrent = {
+            playlistGeneration.value == generation && activePlaylistId.value == songlistID &&
+                (binding?.let(::isAccountCurrent) ?: (_accountBinding.value == null))
+        }
         playlistJob?.cancel()
         activePlaylistId.value = songlistID
         playlistDetail.value = null
@@ -752,17 +695,14 @@ class MainViewModel(
         playlistDetailLoadError.value = null
         playlistDetailFromCache.value = false
         playlistSongsFromCache.value = false
-        playlistJob = scope.launch(Dispatchers.Default) {
+        playlistJob = scope.launch {
             var detailEmitted = false
             var tracksEmitted = false
             try {
                 coroutineScope {
                     launch {
                         repo.getPlaylistDetail(songlistID).collect { emission ->
-                            if (
-                                playlistGeneration.value == generation &&
-                                activePlaylistId.value == songlistID
-                            ) {
+                            if (isCurrent()) {
                                 detailEmitted = true
                                 playlistDetail.value = emission.value
                                 playlistDetailFromCache.value = emission.isFromCache
@@ -771,10 +711,7 @@ class MainViewModel(
                     }
                     launch {
                         repo.getPlaylistTrackAll(songlistID).collect { emission ->
-                            if (
-                                playlistGeneration.value == generation &&
-                                activePlaylistId.value == songlistID
-                            ) {
+                            if (isCurrent()) {
                                 tracksEmitted = true
                                 playlistSongs.value = emission.value
                                 playlistSongsFromCache.value = emission.isFromCache
@@ -782,18 +719,10 @@ class MainViewModel(
                         }
                     }
                 }
-                if (
-                    !detailEmitted &&
-                    playlistGeneration.value == generation &&
-                    activePlaylistId.value == songlistID
-                ) {
+                if (!detailEmitted && isCurrent()) {
                     playlistDetailLoadError.value = UiText { it.playlistDetailLoadFailed }
                 }
-                if (
-                    !tracksEmitted &&
-                    playlistGeneration.value == generation &&
-                    activePlaylistId.value == songlistID
-                ) {
+                if (!tracksEmitted && isCurrent()) {
                     playlistLoadError.value = UiText { it.playlistTracksLoadFailed }
                 }
             } catch (e: CancellationException) {
@@ -871,7 +800,7 @@ class MainViewModel(
                 ensureActive()
                 if (generation != searchGeneration) return@launch
                 searchCursors = groups.associate { group ->
-                    group.provider to SearchCursor.after(requestedOffset = 0, group, SearchPageSize)
+                    group.provider to SearchCursor.after(requestedOffset = 0, group)
                 }
                 searchGroups.value = groups.filter { it.tracks.isNotEmpty() }
                 searchResults.value = groups.interleaved()
@@ -933,10 +862,10 @@ class MainViewModel(
                 if (generation != searchGeneration) return@launch
                 val shownIds = searchResults.value.mapTo(mutableSetOf()) { it.id }
                 val fresh = groups.map { group ->
-                    group.copy(tracks = group.tracks.filterNot { it.id in shownIds })
+                    group.copy(tracks = group.tracks.filter { shownIds.add(it.id) })
                 }
                 searchCursors = searchCursors + groups.associate { group ->
-                    group.provider to SearchCursor.after(offsets.getValue(group.provider), group, SearchPageSize)
+                    group.provider to SearchCursor.after(offsets.getValue(group.provider), group)
                 }
                 searchResults.value = searchResults.value + fresh.interleaved()
                 searchGroups.value = mergeSearchGroups(searchGroups.value, fresh)

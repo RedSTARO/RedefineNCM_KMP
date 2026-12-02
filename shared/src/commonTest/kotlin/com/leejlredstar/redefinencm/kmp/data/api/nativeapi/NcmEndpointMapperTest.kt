@@ -198,7 +198,7 @@ class NcmEndpointMapperTest {
         assertEquals(NcmEndpointAction.PLAYLIST_TRACK_ALL, call.action)
         assertEquals("", call.uri)
         assertEquals(NcmEndpointCrypto.EAPI, call.crypto)
-        assertEquals(json("""{"id":"42","n":100000,"s":8,"limit":1000,"offset":0}"""), call.data)
+        assertEquals(json("""{"id":"42","n":100000,"s":8,"limit":100000,"offset":0}"""), call.data)
         assertEquals(
             json("""{"id":"42","n":100000,"s":"0","limit":15,"offset":2}"""),
             NcmEndpointMapper.map("playlist/track/all", idQuery + mapOf("s" to "0", "limit" to "15.9", "offset" to "2tail")).data,
@@ -208,11 +208,11 @@ class NcmEndpointMapperTest {
     @Test
     fun compositePaginationUsesParseIntThenTheJavaScriptFalsyFallback() {
         assertEquals(
-            JsonPrimitive(1000),
+            JsonPrimitive(100_000),
             NcmEndpointMapper.map("playlist/track/all", idQuery + ("limit" to "0")).data["limit"],
         )
         assertEquals(
-            JsonPrimitive(1000),
+            JsonPrimitive(100_000),
             NcmEndpointMapper.map("playlist/track/all", idQuery + ("limit" to "invalid")).data["limit"],
         )
         assertEquals(

@@ -14,11 +14,15 @@ import io.ktor.util.date.getTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import com.leejlredstar.redefinencm.kmp.util.redactUrlUserInfo
+import com.leejlredstar.redefinencm.kmp.data.auth.LoginRequestGuard
+import com.leejlredstar.redefinencm.kmp.data.auth.normalizeGatewayRoot
+import com.leejlredstar.redefinencm.kmp.data.auth.serverOrigin
 
 private val sensitiveQueryParameterPattern =
     Regex("(?i)([?&](?:audioFP|cookie|key|qrkey|token|access_token|refresh_token|password|captcha|musickey|refresh_key)=)[^&\\s]*")
 
 internal val NcmCredentialCookieAttribute = AttributeKey<String>("NcmCredentialCookie")
+internal val NcmCandidateAddressCheck = AttributeKey<Unit>("NcmCandidateAddressCheck")
 
 internal fun redactSensitiveQueryParameters(message: String): String =
     sensitiveQueryParameterPattern.replace(redactUrlUserInfo(message)) { match ->
@@ -74,8 +78,13 @@ object HttpClientFactory {
         engineFactory: HttpClientEngineFactory<*>,
         cookieTransport: CookieTransport = CookieTransport.HEADER,
         logSink: Logger = Logger.DEFAULT,
+        currentBaseUrl: () -> String = { baseUrl },
+        trustedCookieProvider: (suspend () -> String)? = null,
     ): HttpClient {
+        val normalizedBase = normalizeGatewayRoot(baseUrl)
+        val baseOrigin = normalizedBase?.let(::serverOrigin)
         return HttpClient(engineFactory) {
+            followRedirects = false
             install(ContentNegotiation) {
                 json(ApiJson)
             }
@@ -107,13 +116,27 @@ object HttpClientFactory {
             }
             install(createClientPlugin("NcmCookieTransport") {
                 onRequest { request, _ ->
-                    val rawCookie = request.attributes.getOrNull(NcmCredentialCookieAttribute)
-                        ?: request.url.parameters["cookie"]
-                        ?: request.headers[HttpHeaders.Cookie]
-                        ?: cookieProvider()
-                    val cleanedCookie = cleanCookie(rawCookie)
+                    val requestedOrigin = request.url.build().serverOrigin()
+                    val addressCheck = request.attributes.contains(NcmCandidateAddressCheck)
+                    val candidateCookie = request.attributes.getOrNull(NcmCredentialCookieAttribute)
+                        ?: request.url.parameters["cookie"] ?: request.headers[HttpHeaders.Cookie]
                     request.headers.remove(HttpHeaders.Cookie)
                     request.url.parameters.remove("cookie")
+                    if (addressCheck) return@onRequest
+                    check(baseOrigin != null && requestedOrigin == baseOrigin && serverOrigin(currentBaseUrl()) == baseOrigin) {
+                        "NetEase API server origin changed"
+                    }
+                    // Wait for in-process credential writes to finish and check the origin again.
+                    val trusted = trustedCookieProvider?.invoke() ?: cookieProvider()
+                    LoginRequestGuard.checkCurrent()
+                    check(serverOrigin(currentBaseUrl()) == baseOrigin) { "NetEase API server origin changed" }
+                    check(request.attributes.getOrNull(NcmAccountRequestGuard)?.invoke() != false) {
+                        "NetEase account binding changed"
+                    }
+                    if (trustedCookieProvider != null && !candidateCookie.isNullOrEmpty()) {
+                        check(cleanCookie(candidateCookie) == cleanCookie(trusted)) { "NetEase account binding changed" }
+                    }
+                    val cleanedCookie = cleanCookie(candidateCookie ?: trusted)
                     if (cleanedCookie.isNotEmpty()) {
                         when (cookieTransport) {
                             CookieTransport.HEADER -> request.headers.append(
@@ -127,7 +150,7 @@ object HttpClientFactory {
                 }
             })
             defaultRequest {
-                url(baseUrl)
+                url(normalizedBase ?: "https://invalid-ncm-settings.invalid/")
                 // Treat the configured path as a directory even in legacy saved addresses
                 // without a trailing slash. NCMApi uses relative endpoint paths below it.
                 url.encodedPath = url.encodedPath.trimEnd('/') + "/"

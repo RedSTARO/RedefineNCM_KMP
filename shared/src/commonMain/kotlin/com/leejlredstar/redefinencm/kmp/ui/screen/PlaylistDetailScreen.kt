@@ -96,14 +96,19 @@ fun PlaylistDetailScreen(
     val songsFromCache by viewModel.playlistSongsFromCache.collectAsState()
     val localLibraryEnabled by localLibrary.enabled.collectAsState()
     val playlist = detail?.playlist?.takeIf { it.id == playlistId }
-    val songs = tracks?.songs.orEmpty()
+    val completeTracks = tracks?.takeIf { snapshot ->
+        snapshot.completeTrackCount == snapshot.songs.size &&
+            (playlist == null || snapshot.completeTrackCount?.toLong() == playlist.trackCount)
+    }
+    val songs = completeTracks?.songs.orEmpty()
     val hasCachedContent = detailFromCache || songsFromCache
     val replacePlaylist = remember { settings.getBoolean(SettingKeys.REPLACE_PLAYLIST, SettingKeys.REPLACE_PLAYLIST_DEFAULT) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var confirmDownloadAll by remember { mutableStateOf(false) }
 
-    LaunchedEffect(playlistId) {
+    val accountBinding by viewModel.accountBinding.collectAsState()
+    LaunchedEffect(playlistId, accountBinding) {
         viewModel.openPlaylist(playlistId)
     }
 
@@ -213,16 +218,16 @@ fun PlaylistDetailScreen(
             }
         }
         when {
-            loading && tracks == null -> item(key = "playlist-loading") {
+            loading && completeTracks == null -> item(key = "playlist-loading") {
                 ExpressiveLoadingState(
                     label = strings.playlistLoading,
                     modifier = Modifier.padding(horizontal = LocalExpressivePageGutter.current),
                 )
             }
-            loadError != null && tracks == null -> item(key = "playlist-error") {
+            !loading && completeTracks == null && (loadError != null || tracks != null) -> item(key = "playlist-error") {
                 ExpressiveStatePanel(
                     title = strings.playlistLoadFailed,
-                    message = loadError?.text.orEmpty(),
+                    message = loadError?.text ?: strings.playlistTracksLoadFailed,
                     icon = AppIcons.Refresh,
                     tone = ExpressiveStateTone.Error,
                     actionLabel = strings.retry,
@@ -230,7 +235,7 @@ fun PlaylistDetailScreen(
                     modifier = Modifier.padding(horizontal = LocalExpressivePageGutter.current),
                 )
             }
-            tracks != null && songs.isEmpty() -> item(key = "playlist-empty") {
+            completeTracks != null && songs.isEmpty() -> item(key = "playlist-empty") {
                 ExpressiveStatePanel(
                     title = strings.playlistNoSongsYet,
                     message = strings.playlistEmptyHint,

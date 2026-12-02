@@ -13,6 +13,7 @@ actual fun rememberImportFileLauncher(onFailed: () -> Unit, onImported: (String)
     return remember {
         {
             launchWebSettingsImport(
+                maxBytes = MAX_SETTINGS_BACKUP_BYTES,
                 onImported = { json -> currentOnImported.value(json) },
                 onFailed = { currentOnFailed.value() },
             )
@@ -24,11 +25,11 @@ actual fun rememberImportFileLauncher(onFailed: () -> Unit, onImported: (String)
 actual fun rememberExportFileLauncher(onFailed: () -> Unit): (String) -> Unit {
     val currentOnFailed = rememberUpdatedState(onFailed)
     return remember {
-        { json -> launchWebSettingsExport(json, onFailed = { currentOnFailed.value() }) }
+        { json -> launchWebSettingsExport(json, MAX_SETTINGS_BACKUP_BYTES, onFailed = { currentOnFailed.value() }) }
     }
 }
 
-private fun launchWebSettingsImport(onImported: (String) -> Unit, onFailed: () -> Unit): Unit = js(
+private fun launchWebSettingsImport(maxBytes: Int, onImported: (String) -> Unit, onFailed: () -> Unit): Unit = js(
     """{
         const input = document.createElement("input");
         input.type = "file";
@@ -41,7 +42,8 @@ private fun launchWebSettingsImport(onImported: (String) -> Unit, onFailed: () -
                 if (!file) return;
                 let text;
                 try {
-                    text = await file.text();
+                    if (file.size > maxBytes) throw new Error("Settings backup exceeds byte limit");
+                    text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
                 } catch (error) {
                     onFailed();
                     return;
@@ -57,10 +59,12 @@ private fun launchWebSettingsImport(onImported: (String) -> Unit, onFailed: () -
     }""",
 )
 
-private fun launchWebSettingsExport(json: String, onFailed: () -> Unit): Unit = js(
+private fun launchWebSettingsExport(json: String, maxBytes: Int, onFailed: () -> Unit): Unit = js(
     """{
         try {
+            if (json.length > maxBytes) throw new Error("Settings backup exceeds byte limit");
             const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+            if (blob.size > maxBytes) throw new Error("Settings backup exceeds byte limit");
             const url = URL.createObjectURL(blob);
             const anchor = document.createElement("a");
             anchor.href = url;

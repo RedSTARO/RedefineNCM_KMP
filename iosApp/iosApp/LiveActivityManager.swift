@@ -39,7 +39,7 @@ final class LiveActivityManager {
     private static let playingStaleInterval: TimeInterval = 90
 
     private enum Operation {
-        case content(LyricActivityAttributes.ContentState, track: String)
+        case content(LyricActivityAttributes.ContentState)
         case end
     }
 
@@ -148,9 +148,9 @@ final class LiveActivityManager {
                     lyricIsTitle: data.lyricIsTitle,
                     // The widget moves the progress bar from here, so the app sends no update
                     // just to advance it.
-                    progressStart: receivedAt.addingTimeInterval(-Double(position) / 1000)
-                ),
-                track: Self.trackKey(of: data)
+                    progressStart: receivedAt.addingTimeInterval(-Double(position) / 1000),
+                    trackId: data.trackId
+                )
             )
         } else {
             operation = .end
@@ -158,10 +158,6 @@ final class LiveActivityManager {
         generation &+= 1
         pendingUpdate = PendingUpdate(generation: generation, operation: operation)
         startWorkerIfNeeded()
-    }
-
-    private static func trackKey(of data: LiveActivityData) -> String {
-        "\(data.title)\u{1F}\(data.artist)"
     }
 
     private func startWorkerIfNeeded() {
@@ -181,8 +177,8 @@ final class LiveActivityManager {
             pendingUpdate = nil
             guard update.generation == generation else { continue }
             switch update.operation {
-            case .content(let state, let track):
-                await apply(state, track: track, generation: update.generation)
+            case .content(let state):
+                await apply(state, generation: update.generation)
             case .end:
                 // A queue cleared ends the activity, and the next queue starts afresh.
                 dismissedTrack = nil
@@ -200,15 +196,15 @@ final class LiveActivityManager {
 
     private func apply(
         _ state: LyricActivityAttributes.ContentState,
-        track: String,
         generation expectedGeneration: UInt64
     ) async {
         guard expectedGeneration == generation, !Task.isCancelled else { return }
+        let track = state.trackId
         if let current = activity {
             switch current.activityState {
             case .active, .stale:
                 await current.update(ActivityContent(state: state, staleDate: staleDate(for: state)))
-                activityTrack = track
+                if activity?.id == current.id { activityTrack = track }
                 return
             case .ended:
                 // The system ends an activity after about eight hours, and an ended one takes no
@@ -217,21 +213,20 @@ final class LiveActivityManager {
             case .dismissed:
                 // Removed from the Lock Screen. Unless it had ended first, the person removed it:
                 // none is started again for that track, only for the next one.
-                if !activityEnded { dismissedTrack = activityTrack ?? track }
+                if !activityEnded { dismissedTrack = current.content.state.trackId ?? activityTrack }
                 forgetActivity()
             @unknown default:
                 return
             }
         }
+        // A paused selection is not another playing track and does not release the dismissal.
+        guard state.isPlaying else { return }
         if let dismissed = dismissedTrack {
             guard dismissed != track else { return }
             dismissedTrack = nil
         }
-        // Only playback starts an activity: a queue restored at launch is paused, and an activity
-        // for it would stay on the Lock Screen while nothing plays. iOS refuses a request from the
-        // background, so none is made there either.
-        guard state.isPlaying,
-              UIApplication.shared.applicationState != .background,
+        // iOS refuses a request from the background, so none is made there either.
+        guard UIApplication.shared.applicationState != .background,
               ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         do {
             let started = try Activity.request(
@@ -289,7 +284,7 @@ final class LiveActivityManager {
             candidate.activityState == .active || candidate.activityState == .stale
         })
         if let primary, primary.id != activity?.id {
-            adopt(primary, track: nil)
+            adopt(primary, track: primary.content.state.trackId)
         }
         for extra in existing where extra.id != primary?.id {
             if Task.isCancelled { return }

@@ -35,6 +35,7 @@ class DatabaseSchemaTooNewException(val found: Long, val supported: Long) :
     IllegalStateException("Database schema $found is newer than supported $supported")
 
 internal fun openJvmDatabase(databaseFile: File): SqlDriver {
+    finishDesktopDatabaseIsolation(databaseFile)
     databaseFile.parentFile?.mkdirs()
     val jdbcUrl = "jdbc:sqlite:${databaseFile.absolutePath}"
     val driver = JdbcSqliteDriver(jdbcUrl)

@@ -26,6 +26,7 @@ object WebLyricSurface : PageOverlayLyricSurface {
         isPlaying: Boolean,
         positionMs: Long,
         durationMs: Long,
+        trackId: String?,
     ) {
         // The payload is trimmed and its position clamped, as on every other target, so a
         // negative position never reaches the DOM. Like the desktop window, the browser surface

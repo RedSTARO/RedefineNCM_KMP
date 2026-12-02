@@ -83,7 +83,11 @@ internal class BrowserStorageSqlDriver(
                     if (deleteTable !in CACHE_TABLES) {
                         check(recoverPersistentStorage()) { strings.browserDataSaveFailed }
                     }
-                    val keys = keysForTable(deleteTable)
+                    val keys = if (deleteTable in CACHE_TABLES) keysForTable(deleteTable) else {
+                        check(transaction == null) { strings.browserDataSaveFailed }
+                        val key = storageKey(deleteTable, keyForTable(deleteTable, emptyList()))
+                        if (readStorageValue(key) == null) emptyList() else listOf(key)
+                    }
                     keys.forEach(::removeStorageValue)
                     QueryResult.Value(keys.size.toLong())
                 }
@@ -144,7 +148,7 @@ internal class BrowserStorageSqlDriver(
         recoverPersistentStorage()
         val next = BrowserTransaction(
             enclosing = transaction,
-            snapshot = snapshotStorage(),
+            snapshot = volatileStorage.filterKeys(::isCacheKey),
         )
         transaction = next
         return QueryResult.Value(next)
@@ -242,12 +246,10 @@ internal class BrowserStorageSqlDriver(
         return storageKeys().filter { it.startsWith(prefix) }
     }
 
-    private fun snapshotStorage(): Map<String, String> = volatileStorage.toMap()
-
     private fun restoreStorage(snapshot: Map<String, String>) {
         // Do not erase the whole database to roll back a cache update. Under quota pressure
         // rewriting that snapshot could fail after deleting unrelated playlists and queues.
-        (storageKeys() - snapshot.keys).forEach(::removeStorageValue)
+        (storageKeys().filter(::isCacheKey) - snapshot.keys).forEach(::removeStorageValue)
         snapshot.forEach { (key, value) ->
             if (volatileStorage[key] != value) writeStorageValue(key, value)
         }
@@ -255,20 +257,20 @@ internal class BrowserStorageSqlDriver(
 
     private fun storageKeys(): List<String> = volatileStorage.keys.toList()
 
-    /**
-     * An owned row (the local library, the saved queue, the download list) is read from storage
-     * each time: another tab of the app may have written it since this one loaded, and a change
-     * made from this tab's older copy wrote the other tab's playlists away. Caches stay in memory.
-     * Inside a transaction the snapshot this tab took is the reference, so nothing is refreshed.
-     */
+    /** Never mistake a failed owned-row read for absent or reuse its stale cached value. */
     private fun readStorageValue(key: String): String? {
-        if (persistenceEnabled && transaction == null && key != SCHEMA_VERSION_KEY && !isCacheKey(key)) {
-            runCatching { storage.get(key) }.onSuccess { stored ->
-                if (stored == null) volatileStorage.remove(key) else volatileStorage[key] = stored
-            }
+        if (!isOwnedRow(key)) return volatileStorage[key]
+        check(recoverPersistentStorage()) { strings.browserDataReadFailed }
+        return try {
+            val schema = storage.get(SCHEMA_VERSION_KEY)
+            check(schema == null || schema.toLongOrNull()?.let { it in 0L..AppDatabase.Schema.version } == true)
+            storage.get(key)
+        } catch (failure: Exception) {
+            throw IllegalStateException(strings.browserDataReadFailed, failure)
         }
-        return volatileStorage[key]
     }
+
+    private fun isOwnedRow(key: String): Boolean = key != SCHEMA_VERSION_KEY && !isCacheKey(key)
 
     /**
      * Only Cached* rows are expendable. A cache too large for localStorage stays in memory;
@@ -277,8 +279,12 @@ internal class BrowserStorageSqlDriver(
      * persistence globally: smaller writes can still succeed after a quota failure.
      */
     private fun writeStorageValue(key: String, value: String) {
-        val mustPersist = key != SCHEMA_VERSION_KEY && !isCacheKey(key)
-        if (mustPersist) check(recoverPersistentStorage()) { strings.browserDataSaveFailed }
+        val mustPersist = isOwnedRow(key)
+        if (mustPersist) {
+            // Browser transactions roll back cache rows only; owned rows use their own boundary.
+            check(transaction == null) { strings.browserDataSaveFailed }
+            readStorageValue(key)
+        }
         if (!mustPersist) volatileStorage[key] = value
         if (persistenceEnabled) {
             if (persistValue(key, value)) {

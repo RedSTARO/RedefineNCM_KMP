@@ -71,6 +71,12 @@ class LocalAccount(private val settings: PlatformSettings) {
         emitAll(enabledState.filterNotNull())
     }
 
+    /** Orders an interactive library commit against a local account toggle. Backups bypass this. */
+    internal suspend fun <T> withEnabledLibrary(commit: suspend () -> T): T = writes.withLock {
+        check(isEnabled()) { strings.localAccountWriteDisabled }
+        commit()
+    }
+
     /** Switches the account on or off. Nothing it holds is deleted either way. */
     suspend fun setEnabled(enabled: Boolean): Result<Unit> = writes.withLock {
         settings.awaitLoaded()

@@ -27,6 +27,17 @@ sealed interface DownloadScanResult {
     ) : DownloadScanResult
 }
 
+internal val managedAudioExtensions = setOf("mp3", "flac", "m4a", "aac", "wav", "ogg", "opus")
+
+/** Exact writer namespace; sidecars, arbitrary extensions and noncanonical IDs are not audio. */
+internal fun managedAudioSongId(fileName: String): Long? {
+    val stem = fileName.substringBefore('.')
+    val extension = fileName.substringAfter('.', "")
+    if (extension.lowercase() !in managedAudioExtensions) return null
+    val id = stem.toLongOrNull()?.takeIf { it > 0L } ?: return null
+    return id.takeIf { stem == it.toString() }
+}
+
 /** Scans the RedefineNCM download folder without collapsing failures into an empty library. */
 expect suspend fun scanDownloadedSongs(): DownloadScanResult
 

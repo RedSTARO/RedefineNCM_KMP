@@ -66,7 +66,8 @@ internal class FfmpegTrackEndsDecoder : TrackEndsDecoder {
         readMs(source, PROBE_SETTLE_MS, checkCancelled)
         val landed = source.landedAtMs ?: return null
         val probe = readMs(source, PROBE_LENGTH_MS, checkCancelled)
-        return measureSeekErrorMs(head, probe, landed + PROBE_SETTLE_MS, RATE)
+        if (probe.size != (PROBE_LENGTH_MS * RATE / 1_000L).toInt()) return null
+        return measureSeekErrorMs(head, probe, landed + PROBE_SETTLE_MS, RATE, checkCancelled = checkCancelled)
     }
 
     private fun readMs(source: FfmpegAudioSource, ms: Long, checkCancelled: () -> Unit): FloatArray {

@@ -64,6 +64,9 @@ class QQCredentialRenewerTest {
         canSendCookie: Boolean = true,
         expiryStatus: HttpStatusCode = HttpStatusCode.OK,
         onRenew: () -> Unit = {},
+        onRejectedRequest: () -> Unit = {},
+        refreshStatus: () -> HttpStatusCode = { HttpStatusCode.OK },
+        address: () -> String = { "http://localhost:8080" },
     ): Pair<QQMusicApi, QQCredentialRenewer> {
         lateinit var renewer: QQCredentialRenewer
         val engine = MockEngine { request ->
@@ -81,14 +84,19 @@ class QQCredentialRenewerTest {
                     )
                 path.endsWith("/login/refresh_credential") -> {
                     onRenew()
-                    if (renewedJson == null) {
+                    val status = refreshStatus()
+                    if (status != HttpStatusCode.OK) {
+                        respond("", status, json)
+                    } else if (renewedJson == null) {
                         respond("""{"code":-1,"msg":"未授权"}""", HttpStatusCode.Unauthorized, json)
                     } else {
                         respond("""{"code":0,"msg":"ok","data":$renewedJson}""", HttpStatusCode.OK, json)
                     }
                 }
-                cookie != null && cookie in refusedCookies ->
+                cookie != null && cookie in refusedCookies -> {
+                    onRejectedRequest()
                     respond("""{"code":-1,"msg":"未授权"}""", HttpStatusCode.Unauthorized, json)
+                }
                 else -> respond(
                     """{"code":0,"msg":"ok","data":{"total_num":0,"nextpage":0,"song":[]}}""",
                     HttpStatusCode.OK,
@@ -98,7 +106,7 @@ class QQCredentialRenewerTest {
         }
         val api = QQMusicApi(
             HttpClient(engine).also(clients::add),
-            baseUrl = { "http://localhost:8080" },
+            baseUrl = { address() },
             cookie = { if (canSendCookie) slot.value else "" },
             onRejected = { rejected -> renewer.renewAfterRejection(rejected) },
         )
@@ -210,8 +218,43 @@ class QQCredentialRenewerTest {
 
         // The stored account has already moved on from the one the refused request carried.
         slot.value = RENEWED_COOKIE
-        assertTrue(renewer.renewAfterRejection(OLD))
+        assertEquals(RENEWED_COOKIE, renewer.renewAfterRejection(QQGatewaySession("http://localhost:8080/", OLD))?.credential)
         assertEquals(0, count("/login/refresh_credential"))
+    }
+
+    @Test
+    fun anAccountSwitchOrOriginSwitchWhileWaitingFor401NeverRetries() = runBlocking {
+        for (changeAccount in listOf(true, false)) {
+            requests.clear()
+            val slot = MemorySlot(OLD)
+            var root = "http://192.168.1.2:8080/api"
+            val (api, _) = gateway(slot, refusedCookies = setOf(OLD), address = { root }, onRejectedRequest = {
+                if (changeAccount) slot.value = "musicid=2; musickey=other" else root = "http://other.invalid:8080"
+            })
+            assertNull(api.search("fake", 10))
+            assertEquals(listOf(OLD), requests.map { it.cookie })
+        }
+    }
+
+    @Test
+    fun transientRenewalFailureDoesNotConsumeTheCredentialRenewal() = runBlocking {
+        val slot = MemorySlot(OLD)
+        var status = HttpStatusCode.ServiceUnavailable
+        val (api, _) = gateway(slot, refusedCookies = setOf(OLD), refreshStatus = { status })
+        assertNull(api.search("fake", 10))
+        status = HttpStatusCode.OK
+        assertNotNull(api.search("fake", 10))
+        assertEquals(RENEWED_COOKIE, slot.value)
+        assertEquals(2, count("/login/refresh_credential"))
+    }
+
+    @Test
+    fun aRefreshResponseCannotReplaceTheAccountWithADifferentMusicId() = runBlocking {
+        val slot = MemorySlot(OLD)
+        val (api, _) = gateway(slot, renewedJson = """{"musicid":2,"musickey":"other"}""", refusedCookies = setOf(OLD))
+        assertNull(api.search("fake", 10))
+        assertEquals(OLD, slot.value)
+        assertEquals(1, count("/search/search_by_type"))
     }
 
     private companion object {

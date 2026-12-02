@@ -101,6 +101,7 @@ private const val AndroidPortraitLyricFontSizeLimitDp = 36f
 fun NativeAmllScreen(
     onBack: () -> Unit = {},
     viewModel: NowPlayingViewModel = koinInject(),
+    isActive: Boolean = true,
 ) {
     val metadata by viewModel.currentMedia.collectAsState()
     val playerStatusRestoreState by viewModel.playerStatusRestoreState.collectAsState()
@@ -304,6 +305,7 @@ fun NativeAmllScreen(
                         reducedMotion = reducedMotion,
                         externalRevealRequest = controllerRevealRequest,
                         lyricArtworkAccent = artworkAccent,
+                        routeActive = isActive,
                     )
                 }
             }

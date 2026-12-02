@@ -51,18 +51,21 @@ class LoginFlowsTest {
         val persisted = mutableListOf<String>()
         var signedInCalls = 0
 
-        override suspend fun persist(credential: String): Result<Unit> {
+        override val attempts = LoginAttempts()
+
+        override suspend fun persist(credential: String, allowed: () -> Boolean): Result<Boolean> {
+            if (!allowed()) return Result.success(false)
             val outcome = persistOutcome(credential)
             if (outcome.isSuccess) {
                 persisted += credential
                 storedCredential.value = credential
                 signedIn.value = credential.isNotBlank()
             }
-            return outcome
+            return outcome.map { true }
         }
 
-        override fun onSignedIn() {
-            signedInCalls += 1
+        override fun onSignedIn(attempt: LoginAttempt) {
+            if (attempt.isCurrent) signedInCalls += 1
         }
     }
 
@@ -196,6 +199,58 @@ class LoginFlowsTest {
         assertTrue(flow.expired.value)
         assertEquals(3, method.polls)
         assertTrue(host.persisted.isEmpty())
+    }
+
+    @Test
+    fun anApprovedQrFinishesEvenIfDurableSaveOutlastsTheCode() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val host = FakeHost(this) { release.await(); Result.success(Unit) }
+        val (flow, _) = qrFlow(ScriptedQr(listOf(QrLoginPoll.Confirmed("qr")), lifetimeMillis = 1_250), host)
+        flow.start()
+        advanceTimeBy(3_000)
+        assertFalse(flow.expired.value)
+        assertFalse(flow.success.value)
+        release.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(listOf("qr"), host.persisted)
+        assertTrue(flow.success.value)
+        assertEquals(1, host.signedInCalls)
+    }
+
+    @Test
+    fun pasteSupersedesLateQrAndSmsAnswersOnTheSamePage() = runTest {
+        val host = FakeHost(this)
+        val smsAnswer = CompletableDeferred<Unit>()
+        val qrAnswer = CompletableDeferred<Unit>()
+        val qr = object : QrLoginMethod by ScriptedQr(emptyList()) {
+            override suspend fun poll(session: QrLoginSession): QrLoginPoll {
+                withContext(NonCancellable) { qrAnswer.await() }
+                return QrLoginPoll.Confirmed("qr")
+            }
+        }
+        val (flow, _) = qrFlow(qr, host)
+        flow.start()
+        advanceTimeBy(1_100)
+        val (sms, _) = phoneFlow(ScriptedPhone({ PhoneCodeSend.Sent }) { _, _ ->
+            withContext(NonCancellable) { smsAnswer.await() }
+            PhoneCodeVerify.Confirmed("sms")
+        }, host)
+        sms.setPhone("12345")
+        sms.sendCode()
+        runCurrent()
+        sms.setCode("1234")
+        sms.verify()
+        runCurrent()
+        val paste = host.attempts.begin()
+        assertTrue(host.persist("paste") { paste.isCurrent }.getOrThrow())
+        host.onSignedIn(paste)
+        smsAnswer.complete(Unit)
+        qrAnswer.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(listOf("paste"), host.persisted)
+        assertEquals(1, host.signedInCalls)
+        assertFalse(sms.success.value)
+        assertFalse(flow.success.value)
     }
 
     @Test

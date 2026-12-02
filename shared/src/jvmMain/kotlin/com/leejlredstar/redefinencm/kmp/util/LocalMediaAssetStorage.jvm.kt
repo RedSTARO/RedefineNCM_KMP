@@ -16,6 +16,7 @@ actual object LocalMediaAssetStorage {
     actual suspend fun replaceLyrics(
         songId: Long,
         files: List<LocalTextMediaAsset>,
+        canPublish: () -> Boolean,
     ) {
         val validated = validateLocalLyricAssets(songId, files)
         mutex.withLock {
@@ -28,6 +29,7 @@ actual object LocalMediaAssetStorage {
                     },
                     displaced = jvmAssetFiles(directory, songId, ::isLocalLyricSidecarFileName),
                     move = ::moveAssetFile,
+                    canPublish = canPublish,
                 )
             }
         }
@@ -36,10 +38,12 @@ actual object LocalMediaAssetStorage {
     actual suspend fun readLyrics(
         songId: Long,
         fileNames: Set<String>,
+        canRead: () -> Boolean,
     ): List<LocalTextMediaAsset> {
         val validatedNames = validateLocalLyricFileNames(songId, fileNames)
         return mutex.withLock {
             withContext(Dispatchers.IO) {
+                if (!canRead()) return@withContext emptyList()
                 val directory = jvmDownloadDirectory()
                 if (!directory.exists()) {
                     emptyList()
@@ -50,7 +54,7 @@ actual object LocalMediaAssetStorage {
                         .map { file ->
                             LocalTextMediaAsset(
                                 fileName = file.name,
-                                content = file.readText(Charsets.UTF_8),
+                                content = if (canRead()) file.readText(Charsets.UTF_8) else return@withContext emptyList(),
                             )
                         }
                 }
@@ -145,14 +149,19 @@ private val JVM_DOWNLOAD_DIRECTORY_LABEL: String get() = strings.downloadFolder
 private fun ensureJvmAssetDirectory(): File =
     ensureLocalMediaAssetDirectory(jvmDownloadDirectory(), JVM_DOWNLOAD_DIRECTORY_LABEL)
 
-private fun jvmAssetFileNames(directory: File): List<String> =
-    localMediaAssetFileNames(directory, JVM_DOWNLOAD_DIRECTORY_LABEL)
+private fun jvmAssetFileNames(directory: File): List<String> {
+    recoverLocalMediaAssetBackups(directory, JVM_DOWNLOAD_DIRECTORY_LABEL, ::moveAssetFile)
+    return localMediaAssetFileNames(directory, JVM_DOWNLOAD_DIRECTORY_LABEL)
+}
 
 private fun jvmAssetFiles(
     directory: File,
     songId: Long,
     predicate: (Long, String) -> Boolean,
-): List<File> = localMediaAssetFiles(directory, songId, JVM_DOWNLOAD_DIRECTORY_LABEL, predicate)
+): List<File> {
+    recoverLocalMediaAssetBackups(directory, JVM_DOWNLOAD_DIRECTORY_LABEL, ::moveAssetFile)
+    return localMediaAssetFiles(directory, songId, JVM_DOWNLOAD_DIRECTORY_LABEL, predicate)
+}
 
 private fun moveAssetFile(source: File, target: File) {
     try {

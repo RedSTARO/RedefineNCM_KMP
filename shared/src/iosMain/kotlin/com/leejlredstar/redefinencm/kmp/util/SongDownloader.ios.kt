@@ -8,7 +8,7 @@ import platform.Foundation.NSURL
 
 /** iOS actual：写入应用 Documents/RedefineNCM/，供本地库扫描与离线播放复用。 */
 actual object SongDownloader {
-    actual fun discardPartial(songId: Long) = Unit
+    actual fun discardPartial(songId: Long) = IosBackgroundDownloadCoordinator.discard(songId)
 
     actual suspend fun download(
         item: DownloadRequestItem,
@@ -17,19 +17,14 @@ actual object SongDownloader {
     ): DownloadedSongFile {
         require(item.url.isNotBlank()) { strings.downloadUrlEmpty }
 
-        val existingSnapshots = when (val scan = scanDownloadedSongs()) {
-            is DownloadScanResult.Success -> scan.snapshots
-            is DownloadScanResult.Failure -> throw scan.cause
-                ?: IllegalStateException(scan.message)
-        }
-        existingSnapshots.firstOrNull { it.id == item.id }?.let { existing ->
+        findIosDownloadedSong(iosDownloadDirectoryPath(), item.id)?.let { existing ->
             onProgress(existing.sizeBytes ?: 0L, existing.sizeBytes)
             if (!onReadyToPublish()) throw CancellationException(strings.downloadCanceledNotSaved)
             return DownloadedSongFile(fileName = existing.fileName, uri = existing.uri)
         }
 
         val url = NSURL.URLWithString(item.url) ?: error(strings.downloadUrlInvalid)
-        val extension = extensionFromUrl(item.url)
+        val extension = managedAudioExtensionFromUrl(item.url)
         val fileName = "${item.id}.$extension"
         onProgress(0L, item.expectedBytes)
         return IosBackgroundDownloadCoordinator.download(url, fileName, onProgress, onReadyToPublish)

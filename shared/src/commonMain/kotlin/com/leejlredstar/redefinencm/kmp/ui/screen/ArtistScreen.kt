@@ -17,11 +17,11 @@ import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,6 +29,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.leejlredstar.redefinencm.kmp.data.Repository
 import com.leejlredstar.redefinencm.kmp.data.api.dto.AlbumSummary
+import com.leejlredstar.redefinencm.kmp.data.api.dto.ArtistAlbums
 import com.leejlredstar.redefinencm.kmp.i18n.UiText
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.player.PlaybackSource
@@ -45,7 +46,6 @@ import com.leejlredstar.redefinencm.kmp.ui.icon.AppIcons
 import com.leejlredstar.redefinencm.kmp.ui.theme.rememberArtworkAccent
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import com.leejlredstar.redefinencm.kmp.util.SettingKeys
-import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 
 /** An artist profile, their most played songs, and their albums. */
@@ -59,10 +59,11 @@ fun ArtistScreen(
     player: PlatformPlayer = koinInject(),
     settings: PlatformSettings = koinInject(),
 ) {
-    var reload by remember { mutableIntStateOf(0) }
-    val load by rememberCatalogLoad("artist:$artistId", reload) { repository.getArtistPage(artistId) }
-    val page = (load as? CatalogLoad.Loaded)?.value
-    val profile = page?.profile
+    var reload by remember(artistId) { mutableIntStateOf(0) }
+    var reloadSongs by remember(artistId) { mutableIntStateOf(0) }
+    val load by rememberCatalogLoad("artist:$artistId", reload) { repository.getArtistProfile(artistId) }
+    val songsLoad by rememberCatalogLoad("artist-songs:$artistId", reloadSongs) { repository.getArtistTopSongs(artistId) }
+    val profile = (load as? CatalogLoad.Loaded)?.value
     val picture = profile?.avatar?.ifBlank { null } ?: profile?.cover
     val accent = rememberArtworkAccent(
         requestKey = picture,
@@ -72,17 +73,23 @@ fun ArtistScreen(
     val playWholeList = remember {
         settings.getBoolean(SettingKeys.REPLACE_PLAYLIST, SettingKeys.REPLACE_PLAYLIST_DEFAULT)
     }
-    val songs = page?.topSongs.orEmpty()
+    val songs = (songsLoad as? CatalogLoad.Loaded)?.value.orEmpty()
     val queue = remember(songs) { songs.map { it.toMediaInfo() } }
     val artistName = profile?.name.orEmpty()
     val source = UiText { it.playbackSourceArtist(artistName) }
 
-    // Albums after the first page, fetched on request.
-    var extraAlbums by remember(artistId) { mutableStateOf<List<AlbumSummary>>(emptyList()) }
-    var moreAlbums by remember(page) { mutableStateOf(page?.moreAlbums == true) }
-    var albumsLoading by remember(artistId) { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
-    val albums = page?.albums.orEmpty() + extraAlbums
+    var albumsState by remember(artistId) { mutableStateOf(ArtistAlbumPaging()) }
+    var albumRequest by remember(artistId) { mutableIntStateOf(0) }
+    var albumsLoading by remember(artistId) { mutableStateOf(true) }
+    var albumsFailed by remember(artistId) { mutableStateOf(false) }
+    LaunchedEffect(artistId, albumRequest) {
+        albumsLoading = true
+        albumsFailed = false
+        val page = repository.getArtistAlbums(artistId, albumsState.nextOffset)
+        if (page == null) albumsFailed = true else albumsState = albumsState.append(page)
+        albumsLoading = false
+    }
+    val albums = albumsState.albums
 
     CatalogPage(title = artistName, onBack = onBack, scaffoldPadding = scaffoldPadding) {
         when (load) {
@@ -149,6 +156,15 @@ fun ArtistScreen(
                         if (profile.briefDesc.isNotBlank()) CatalogDescription(profile.briefDesc)
                     }
                 }
+                when (songsLoad) {
+                    CatalogLoad.Loading -> item(key = "songs-loading") {
+                        ExpressiveLoadingState(label = strings.popularSongs)
+                    }
+                    CatalogLoad.Failed -> item(key = "songs-error") {
+                        ArtistSectionRetry(strings.popularSongs) { reloadSongs++ }
+                    }
+                    is CatalogLoad.Loaded -> Unit
+                }
                 if (songs.isNotEmpty()) {
                     item(key = "songs-title") {
                         ExpressiveSectionTitle(
@@ -175,7 +191,7 @@ fun ArtistScreen(
                         )
                     }
                 }
-                if (albums.isNotEmpty()) {
+                if (albums.isNotEmpty() || albumsLoading || albumsFailed) {
                     item(key = "albums-title") {
                         val gutter = LocalExpressivePageGutter.current
                         ExpressiveSectionTitle(
@@ -183,32 +199,20 @@ fun ArtistScreen(
                             modifier = Modifier.padding(start = gutter, end = gutter, top = 24.dp, bottom = 8.dp),
                         )
                     }
-                    itemsIndexed(albums, key = { _, album -> "album-${album.id}" }) { index, album ->
-                        AlbumRow(album, index, albums.size) { onOpenAlbum(album.id) }
-                    }
-                    if (moreAlbums) {
-                        item(key = "albums-more") {
-                            Box(
-                                Modifier.fillMaxWidth().padding(horizontal = LocalExpressivePageGutter.current, vertical = 8.dp),
-                                contentAlignment = Alignment.CenterStart,
-                            ) {
-                                TextButton(
-                                    enabled = !albumsLoading,
-                                    onClick = {
-                                        albumsLoading = true
-                                        scope.launch {
-                                            val next = repository.getArtistAlbums(artistId, offset = albums.size)
-                                            if (next != null) {
-                                                val shown = albums.mapTo(mutableSetOf()) { it.id }
-                                                extraAlbums = extraAlbums + next.hotAlbums.filterNot { it.id in shown }
-                                                moreAlbums = next.more && next.hotAlbums.isNotEmpty()
-                                            }
-                                            albumsLoading = false
-                                        }
-                                    },
-                                ) {
-                                    Text(if (albumsLoading) strings.loading else strings.moreAlbums)
-                                }
+                }
+                itemsIndexed(albums, key = { _, album -> "album-${album.id}" }) { index, album ->
+                    AlbumRow(album, index, albums.size) { onOpenAlbum(album.id) }
+                }
+                if (albumsFailed) {
+                    item(key = "albums-error") { ArtistSectionRetry(strings.albums) { albumRequest++ } }
+                } else if (albumsLoading || albumsState.more) {
+                    item(key = "albums-more") {
+                        Box(
+                            Modifier.fillMaxWidth().padding(horizontal = LocalExpressivePageGutter.current, vertical = 8.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            TextButton(enabled = !albumsLoading, onClick = { albumsLoading = true; albumRequest++ }) {
+                                Text(if (albumsLoading) strings.loading else strings.moreAlbums)
                             }
                         }
                     }
@@ -216,6 +220,34 @@ fun ArtistScreen(
             }
         }
     }
+}
+
+internal data class ArtistAlbumPaging(
+    val albums: List<AlbumSummary> = emptyList(),
+    val nextOffset: Int = 0,
+    val more: Boolean = false,
+) {
+    fun append(page: ArtistAlbums): ArtistAlbumPaging {
+        val seen = albums.mapTo(mutableSetOf()) { it.id }
+        return ArtistAlbumPaging(
+            albums + page.hotAlbums.filter { it.id > 0 && seen.add(it.id) },
+            nextOffset + page.hotAlbums.size,
+            page.more && page.hotAlbums.isNotEmpty(),
+        )
+    }
+}
+
+@Composable
+private fun ArtistSectionRetry(title: String, retry: () -> Unit) {
+    ExpressiveStatePanel(
+        title = title,
+        message = strings.checkNetworkAndRetry,
+        icon = AppIcons.Refresh,
+        tone = ExpressiveStateTone.Error,
+        actionLabel = strings.retry,
+        onAction = retry,
+        modifier = Modifier.padding(horizontal = LocalExpressivePageGutter.current),
+    )
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)

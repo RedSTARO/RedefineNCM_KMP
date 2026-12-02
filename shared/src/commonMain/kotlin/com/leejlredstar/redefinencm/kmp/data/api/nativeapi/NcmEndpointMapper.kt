@@ -87,7 +87,7 @@ internal object NcmEndpointMapper {
             uri = "",
             data = buildJsonObject {
                 playlistDetailData(query)
-                put("limit", parseIntegerOrDefault(query["limit"], 1000))
+                put("limit", parseIntegerOrDefault(query["limit"], 100_000))
                 put("offset", parseIntegerOrDefault(query["offset"], 0))
             },
             action = NcmEndpointAction.PLAYLIST_TRACK_ALL,

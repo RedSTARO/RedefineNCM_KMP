@@ -61,7 +61,9 @@ PLV 已被接收而 PLD 失败不能伪装成成功或换端点重报。HTTP 压
 
 离线测试覆盖固定随机源密码向量、路由/字段类型/响应形状、gzip 上限、NCBL 帧和 HTTP 分派。
 密码向量使用 Node 内置成熟密码实现及固定上游源码生成；这些脚本仅用于开发验证，
-不是运行时依赖，不启动服务器。
+不是运行时依赖，不启动服务器。JVM 与 iOS 共用 `nativeTransportTest` 中的已知答案，分别调用
+JVM provider 和实际 OpenSSL（包括 ChaCha20 的 EVP 路径及固定宽度的 BN 模幂）。在 macOS
+运行 `./gradlew :shared:iosSimulatorArm64Test` 才能验证 iOS 后端；Web 不执行这些向量。
 
 可选联网冒烟测试只创建临时内存匿名会话，测试搜索、详情、歌词、取流及二维码申请/匿名轮询，
 不读取本机真实账号，不执行扫码确认、收藏、打卡、播放上报、VIP 领奖等账号写操作：

@@ -17,6 +17,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -51,7 +52,9 @@ class QrLoginPresenter : LoginMethodPresenter {
     @Composable
     override fun Content(method: LoginMethod, host: LoginHost, isActive: Boolean) {
         val qrMethod = method as QrLoginMethod
-        val flow = inMemoryViewModel(key = method.id) { QrLoginSession(QrLoginFlow(qrMethod, host)) }.flow
+        val session = inMemoryViewModel(key = method.id) { QrLoginSession(QrLoginFlow(qrMethod, host)) }
+        val flow = session.flow
+        LaunchedEffect(session, isActive) { if (isActive) session.startOnce() }
         val imagePng by flow.imagePng.collectAsState()
         val status by flow.status.collectAsState()
         val loading by flow.loading.collectAsState()
@@ -106,7 +109,7 @@ class QrLoginPresenter : LoginMethodPresenter {
                 loading || showCode -> TextButton(onClick = { flow.cancel() }) { Text(strings.cancel) }
                 else -> LoginPrimaryButton(
                     label = if (decodeFailed || expired) strings.regenerateQrCode else strings.generateQrCode,
-                    onClick = { flow.start() },
+                    onClick = { if (isActive) flow.start() },
                 )
             }
         }
@@ -114,7 +117,13 @@ class QrLoginPresenter : LoginMethodPresenter {
 }
 
 private class QrLoginSession(val flow: QrLoginFlow) : androidx.lifecycle.ViewModel() {
-    init { flow.start() }
+    private var started = false
+
+    fun startOnce() {
+        if (started) return
+        started = true
+        flow.start()
+    }
 
     override fun onCleared() { flow.cancel() }
 }

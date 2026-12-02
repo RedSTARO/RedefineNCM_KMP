@@ -4,6 +4,7 @@ import com.leejlredstar.redefinencm.kmp.data.api.ApiJson
 import com.leejlredstar.redefinencm.kmp.data.api.HttpClientFactory
 import com.leejlredstar.redefinencm.kmp.data.api.NcmCredentialCookieAttribute
 import com.leejlredstar.redefinencm.kmp.data.api.nativecrypto.platformNcmCrypto
+import com.leejlredstar.redefinencm.kmp.data.auth.LoginRequestGuard
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngineFactory
@@ -48,12 +49,12 @@ internal object NativeNcmClientFactory {
             // It is an in-process attribute, never an HTTP cookie sent to native-ncm.invalid.
             install(createClientPlugin("NativeNcmCredential") {
                 onRequest { request, _ ->
+                    LoginRequestGuard.checkCurrent()
                     val cookie = request.attributes.getOrNull(NcmCredentialCookieAttribute)
                         ?: request.url.parameters["cookie"]
                         ?: store.credential()
-                    if (!request.attributes.contains(NcmCredentialCookieAttribute)) {
-                        request.attributes.put(NcmCredentialCookieAttribute, HttpClientFactory.cleanCookie(cookie))
-                    }
+                    request.attributes.remove(NcmCredentialCookieAttribute)
+                    request.attributes.put(NcmCredentialCookieAttribute, HttpClientFactory.cleanCookie(cookie))
                     request.headers.remove(HttpHeaders.Cookie)
                     request.url.parameters.remove("cookie")
                 }

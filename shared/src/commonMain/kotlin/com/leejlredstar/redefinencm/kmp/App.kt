@@ -638,6 +638,7 @@ private fun AppContent(
                 }
             }
             fun selectTab(tab: TabDest) {
+                desktopSheets.dismiss()
                 // An explicit focus request belongs to the visit that raised it, not to a
                 // later direct tap on the Search tab after an interruption.
                 if (tab != currentTab || pushedStack.isNotEmpty()) {
@@ -737,18 +738,18 @@ private fun AppContent(
                     ?.takeIf(String::isNotBlank)
                     ?: strings.thisSong
                 // The other provider's copy is offered, never taken without asking.
-                val offerSwitch = nowPlayingViewModel.canOfferSourceSwitch(failure)
+                val switchSource = nowPlayingViewModel.sourceSwitchAction(failure)
                 desktopSnackbarVisible = true
                 val result = try {
                     snackbarHostState.showSnackbar(
                         message = strings.playbackFailed(title, failure.message),
-                        actionLabel = if (offerSwitch) strings.switchSource else null,
-                        duration = if (offerSwitch) SnackbarDuration.Long else SnackbarDuration.Short,
+                        actionLabel = if (switchSource != null) strings.switchSource else null,
+                        duration = if (switchSource != null) SnackbarDuration.Long else SnackbarDuration.Short,
                     )
                 } finally {
                     desktopSnackbarVisible = false
                 }
-                if (result == SnackbarResult.ActionPerformed) nowPlayingViewModel.switchSourceForCurrent()
+                if (result == SnackbarResult.ActionPerformed) switchSource?.invoke()
             }
             val sourceSwitchMessage by nowPlayingViewModel.sourceSwitchMessage.collectAsState()
             LaunchedEffect(sourceSwitchMessage) {
@@ -808,6 +809,7 @@ private fun AppContent(
                         saveableStateHolder.SaveableStateProvider(layer.stateKey()) {
                             PlaybackRoute(
                                 destination = layer.dest,
+                                isActive = layer == windowPlayer,
                                 onBack = ::back,
                                 onOpenLyrics = ::openFullLyric,
                                 initialAccent = rawChromeAccent,
@@ -883,6 +885,9 @@ private fun AppContent(
                         desktopRailState.targetValue == WideNavigationRailValue.Expanded
                     LaunchedEffect(desktopCompact) {
                         if (desktopCompact) desktopRailState.collapse()
+                    }
+                    LaunchedEffect(showDesktopBar) {
+                        desktopSheets.dismissIfUnavailable(showDesktopBar)
                     }
 
                     val bottomNavVisible = showTabs && !keyboardVisible && when {
@@ -1081,6 +1086,7 @@ private fun AppContent(
                                             )
                                             PushedDest.NowPlaying, PushedDest.FullLyric -> PlaybackRoute(
                                                 destination = dest,
+                                                isActive = target == activeDestination,
                                                 onBack = ::back,
                                                 onOpenLyrics = ::openFullLyric,
                                                 initialAccent = rawChromeAccent,
@@ -1200,7 +1206,7 @@ private fun AppContent(
                                     }
                                 }
                             }
-                            if (showDesktopRail) {
+                            if (showDesktopBar && desktopSheets.anyOpen) {
                                 PlaybackPresentationTheme {
                                     DesktopTransportSheetsHost(
                                         sheets = desktopSheets,
@@ -1276,6 +1282,7 @@ private fun AppContent(
 @Composable
 private fun PlaybackRoute(
     destination: PushedDest,
+    isActive: Boolean,
     onBack: () -> Unit,
     onOpenLyrics: () -> Unit,
     initialAccent: Color?,
@@ -1288,8 +1295,9 @@ private fun PlaybackRoute(
                 onOpenLyrics = onOpenLyrics,
                 initialAccent = initialAccent,
                 onAccentColor = onAccentColor,
+                isActive = isActive,
             )
-            PushedDest.FullLyric -> AmllPlayerScreen(onBack = onBack)
+            PushedDest.FullLyric -> AmllPlayerScreen(onBack = onBack, isActive = isActive)
             else -> error("Not a playback destination")
         }
     }

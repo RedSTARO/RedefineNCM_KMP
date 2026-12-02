@@ -85,10 +85,10 @@ class DesktopFloatingWindowControllerTest {
         publish(title = "First", lyric = "line one")
         DesktopLyricWindow.hide()
 
-        publish(title = "First", lyric = "line two")
+        publish(title = "First", lyric = "line two", artwork = "https://example.test/replaced.jpg")
         assertFalse(DesktopLyricWindow.isWindowVisible.value)
 
-        publish(title = "Second", lyric = "next track")
+        publish(title = "First", lyric = "next track", trackId = "qq:123")
         assertTrue(DesktopLyricWindow.isWindowVisible.value)
     }
 
@@ -99,6 +99,7 @@ class DesktopFloatingWindowControllerTest {
         val content = DesktopLyricWindow.floatingLyricData.value
 
         DesktopLyricWindow.updateLyric(
+            trackId = "123",
             title = "First",
             artist = "Artist",
             currentLyric = "line one",
@@ -114,13 +115,19 @@ class DesktopFloatingWindowControllerTest {
         assertEquals(0.35f, DesktopLyricWindow.playbackProgress.value.fraction)
     }
 
-    private fun publish(title: String, lyric: String) {
+    private fun publish(
+        title: String,
+        lyric: String,
+        trackId: String = "123",
+        artwork: String = "https://example.test/$title.jpg",
+    ) {
         DesktopLyricWindow.updateLyric(
+            trackId = trackId,
             title = title,
             artist = "Artist",
             currentLyric = lyric,
             nextLyric = "Next",
-            artworkUri = "https://example.test/$title.jpg",
+            artworkUri = artwork,
             isPlaying = true,
             positionMs = 1_000L,
             durationMs = 120_000L,

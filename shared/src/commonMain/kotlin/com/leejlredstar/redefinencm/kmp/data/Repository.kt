@@ -7,6 +7,7 @@ import com.leejlredstar.redefinencm.kmp.data.api.NcmResponseBodyKind
 import com.leejlredstar.redefinencm.kmp.data.api.dto.*
 import com.leejlredstar.redefinencm.kmp.data.api.safeApiCall
 import com.leejlredstar.redefinencm.kmp.data.db.AppDatabase
+import com.leejlredstar.redefinencm.kmp.data.auth.NeteaseCredentialSlot
 import com.leejlredstar.redefinencm.kmp.download.PersistedDownloadQueue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -14,6 +15,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -86,6 +89,7 @@ class Repository(
     private val api: NCMApi,
     private val db: AppDatabase,
     private val cache: MetadataCache = MetadataCache(db),
+    private val credentials: NeteaseCredentialSlot? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val relayCapability = MutableStateFlow(EndpointCapability.UNKNOWN)
@@ -93,7 +97,7 @@ class Repository(
     private val userLevelRequestMutex = Mutex()
     private val lyricCacheMutex = Mutex()
     private var nextUserLevelRequestGeneration = 0L
-    private val latestAcceptedUserLevelByUid = mutableMapOf<Long, Pair<Long, UserLevelResponse>>()
+    private val latestAcceptedUserLevel = mutableMapOf<Pair<Long, String>, Pair<Long, UserLevelResponse>>()
 
     private companion object {
         const val API_SUCCESS_CODE = 200
@@ -108,109 +112,101 @@ class Repository(
      * The answer comes back whatever its code: a refusal says something about the credential,
      * and only a request that failed is null. The caller tells them apart.
      */
-    suspend fun getUserAccount(): UserAccount? = safeApiCall { api.userAccount() }
+    suspend fun getUserAccount(cookie: String, isCurrent: () -> Boolean): UserAccount? =
+        if (isCurrent()) safeApiCall { api.userAccount(cookie, isCurrent) } else null
 
     /** Process-start action: claim every completed VIP task reward once for the logged-in account. */
     suspend fun claimAllVipGrowthPoints(
         credentialCookie: String,
+        isCurrent: () -> Boolean = { true },
     ): VipGrowthPointResponse? {
         require(credentialCookie.isNotBlank()) { "credentialCookie must not be blank" }
-        return safeApiCall { api.vipGrowthPointGetAll(credentialCookie) }
+        return safeApiCall { api.vipGrowthPointGetAll(credentialCookie, isCurrent) }
             ?.takeIf { it.code == API_SUCCESS_CODE }
     }
 
-    fun getUserDetail(uid: Long): Flow<CacheThenNetworkData<UserDetail>> = cacheThenNetworkFlow(
-        readCache = {
-            runCatching {
-                db.cachedUserDetailQueries.selectByUid(uid).executeAsOneOrNull()
-                    ?.let { json.decodeFromString<UserDetail>(it) }
-            }.getOrNull()?.takeIf { it.code == API_SUCCESS_CODE }
-        },
-        fetchNetwork = {
-            safeApiCall { api.userDetail(uid) }
-                ?.takeIf { it.code == API_SUCCESS_CODE }
-        },
-        writeCache = { network ->
-            cache.write(MetadataCacheTable.CachedUserDetail, uid, json.encodeToString(network))
-        },
-        onCacheHit = { cache.touch(MetadataCacheTable.CachedUserDetail, uid) },
+    private fun <T> accountFlow(
+        account: NcmAccountRequest,
+        table: MetadataCacheTable,
+        id: Long,
+        read: () -> String?,
+        decode: (String) -> T?,
+        fetch: suspend () -> T?,
+        encode: (T) -> String,
+    ): Flow<CacheThenNetworkData<T>> = flow {
+        if (!account.isCurrent()) return@flow
+        readBoundAccountCache(account, read, decode)?.let { cached ->
+            if (!account.isCurrent()) return@flow
+            emit(CacheThenNetworkData(cached, CacheThenNetworkSource.CACHE))
+            writeCacheBestEffort { cache.touch(table, id) }
+        }
+        if (!account.isCurrent() || !account.networkAllowed() || !account.isCurrent()) return@flow
+        val network = fetch() ?: return@flow
+        if (!account.isCurrent()) return@flow
+        writeCacheBestEffort { writeBoundAccountCache(account, table, id, encode(network)) }
+        if (account.isCurrent()) emit(CacheThenNetworkData(network, CacheThenNetworkSource.NETWORK))
+    }.flowOn(Dispatchers.Default)
+
+    private fun <T> readBoundAccountCache(account: NcmAccountRequest, read: () -> String?, decode: (String) -> T?): T? =
+        runCatching {
+            read()?.let { json.decodeFromString<BoundAccountCache>(it) }
+                ?.takeIf { it.uid == account.uid && it.credentialKey == account.credentialKey }
+                ?.let { decode(it.payload) }
+        }.getOrNull()
+
+    private suspend fun writeBoundAccountCache(account: NcmAccountRequest, table: MetadataCacheTable, id: Long, payload: String) {
+        cache.write(table, id, json.encodeToString(BoundAccountCache(account.uid, account.credentialKey, payload)), account.isCurrent)
+    }
+
+    internal fun getUserDetail(account: NcmAccountRequest): Flow<CacheThenNetworkData<UserDetail>> = accountFlow(
+        account, MetadataCacheTable.CachedUserDetail, account.uid,
+        read = { db.cachedUserDetailQueries.selectByUid(account.uid).executeAsOneOrNull() },
+        decode = { json.decodeFromString<UserDetail>(it).takeIf { response -> response.validFor(account.uid) } },
+        fetch = { safeApiCall { api.userDetail(account.uid, account.cookie, account.isCurrent) }?.takeIf { it.validFor(account.uid) } },
+        encode = { json.encodeToString(it) },
     )
 
-    fun getUserLevel(uid: Long): Flow<CacheThenNetworkData<UserLevelResponse>> {
-        require(uid > 0) { "uid must be positive" }
-        return flow {
-            userLevelRequestMutex.lock()
-            try {
-                readCachedUserLevel(uid)?.let { cached ->
-                    // Keep the cache read and emission ordered before a concurrent newer refresh.
-                    emit(CacheThenNetworkData(cached, CacheThenNetworkSource.CACHE))
-                    writeCacheBestEffort { cache.touch(MetadataCacheTable.CachedUserLevel, uid) }
-                }
-            } finally {
-                userLevelRequestMutex.unlock()
+    private fun UserDetail.validFor(uid: Long) = code == API_SUCCESS_CODE && profile.userId == uid
+
+    internal fun getUserLevel(account: NcmAccountRequest): Flow<CacheThenNetworkData<UserLevelResponse>> = flow {
+        if (!account.isCurrent()) return@flow
+        val cached = userLevelRequestMutex.withLock { readCachedUserLevel(account) }
+        if (cached != null && account.isCurrent()) {
+            emit(CacheThenNetworkData(cached, CacheThenNetworkSource.CACHE))
+            writeCacheBestEffort { cache.touch(MetadataCacheTable.CachedUserLevel, account.uid) }
+        }
+        if (!account.networkAllowed()) return@flow
+        val result = refreshUserLevel(account) ?: return@flow
+        if (account.isCurrent()) emit(CacheThenNetworkData(result, CacheThenNetworkSource.NETWORK))
+    }
+
+    private fun UserLevelResponse.validFor(uid: Long) = code == API_SUCCESS_CODE && data?.userId == uid
+
+    private fun readCachedUserLevel(account: NcmAccountRequest): UserLevelResponse? = readBoundAccountCache(
+        account,
+        read = { db.cachedUserLevelQueries.selectByUid(account.uid).executeAsOneOrNull() },
+        decode = { json.decodeFromString<UserLevelResponse>(it).takeIf { response -> response.validFor(account.uid) } },
+    )
+
+    internal suspend fun refreshUserLevel(account: NcmAccountRequest): UserLevelResponse? {
+        if (!account.isCurrent()) return null
+        val generation = userLevelRequestMutex.withLock { ++nextUserLevelRequestGeneration }
+        val response = safeApiCall { api.userLevel(account.cookie, account.isCurrent) }
+            ?.takeIf { it.validFor(account.uid) } ?: return null
+        return userLevelRequestMutex.withLock {
+            if (!account.isCurrent()) return@withLock null
+            val key = account.uid to account.credentialKey
+            val committed = latestAcceptedUserLevel[key]
+            if (committed != null && generation < committed.first) return@withLock committed.second
+            writeCacheBestEffort {
+                writeBoundAccountCache(account, MetadataCacheTable.CachedUserLevel, account.uid, json.encodeToString(response))
             }
-            val requestGeneration = beginUserLevelRequest()
-            val network = fetchUserLevel(uid) ?: return@flow
-            if (writeUserLevelIfCurrent(uid, requestGeneration, network)) {
-                emit(CacheThenNetworkData(network, CacheThenNetworkSource.NETWORK))
-            } else {
-                userLevelRequestMutex.lock()
-                try {
-                    (latestAcceptedUserLevelByUid[uid]?.second ?: readCachedUserLevel(uid))?.let { committed ->
-                        // A newer network refresh won the generation race. Surface that committed
-                        // value instead of ending this account-level flow without any result.
-                        emit(CacheThenNetworkData(committed, CacheThenNetworkSource.NETWORK))
-                    }
-                } finally {
-                    userLevelRequestMutex.unlock()
-                }
-            }
+            if (!account.isCurrent()) return@withLock null
+            latestAcceptedUserLevel.remove(key)
+            latestAcceptedUserLevel[key] = generation to response
+            if (latestAcceptedUserLevel.size > 4) latestAcceptedUserLevel.remove(latestAcceptedUserLevel.keys.first())
+            response
         }
-    }
-
-    private fun readCachedUserLevel(uid: Long): UserLevelResponse? = runCatching {
-        db.cachedUserLevelQueries.selectByUid(uid).executeAsOneOrNull()
-            ?.let { json.decodeFromString<UserLevelResponse>(it) }
-    }.getOrNull()?.takeIf { response ->
-        response.code == API_SUCCESS_CODE && response.data?.userId == uid
-    }
-
-    private suspend fun fetchUserLevel(
-        uid: Long,
-        credentialCookie: String? = null,
-    ): UserLevelResponse? = safeApiCall { api.userLevel(credentialCookie) }
-        ?.takeIf { response ->
-            response.code == API_SUCCESS_CODE && response.data?.userId == uid
-        }
-
-    suspend fun refreshUserLevel(
-        uid: Long,
-        credentialCookie: String? = null,
-    ): UserLevelResponse? {
-        require(uid > 0) { "uid must be positive" }
-        val requestGeneration = beginUserLevelRequest()
-        val network = fetchUserLevel(uid, credentialCookie) ?: return null
-        return network.takeIf {
-            writeUserLevelIfCurrent(uid, requestGeneration, network)
-        }
-    }
-
-    private suspend fun beginUserLevelRequest(): Long = userLevelRequestMutex.withLock {
-        ++nextUserLevelRequestGeneration
-    }
-
-    private suspend fun writeUserLevelIfCurrent(
-        uid: Long,
-        requestGeneration: Long,
-        response: UserLevelResponse,
-    ): Boolean = userLevelRequestMutex.withLock {
-        val latestCommitted = latestAcceptedUserLevelByUid[uid]?.first ?: Long.MIN_VALUE
-        if (requestGeneration < latestCommitted) return@withLock false
-        writeCacheBestEffort { cache.write(MetadataCacheTable.CachedUserLevel, uid, json.encodeToString(response)) }
-        // A newer network answer wins even when it could not be cached. An older in-flight
-        // request must not then replace it with the stale value still on disk.
-        latestAcceptedUserLevelByUid[uid] = requestGeneration to response
-        true
     }
 
     suspend fun getUserRecord(
@@ -237,10 +233,15 @@ class Repository(
         uid: Long,
         recentLimit: Int = 100,
         credentialCookie: String? = null,
+        isCurrent: () -> Boolean = { true },
     ): PlaybackAccountSnapshot = coroutineScope {
         require(uid > 0) { "uid must be positive" }
         require(recentLimit > 0) { "recentLimit must be positive" }
-        val level = async { refreshUserLevel(uid, credentialCookie) }
+        val level = async {
+            credentialCookie?.takeIf { ncmCredentialKey(it).isNotEmpty() }?.let {
+                refreshUserLevel(NcmAccountRequest(NcmAccountBinding(uid, it), isCurrent = isCurrent))
+            }
+        }
         val record = async { getUserRecord(uid, type = 1, credentialCookie) }
         val recent = async { getRecentSongs(recentLimit, credentialCookie) }
         PlaybackAccountSnapshot(
@@ -251,74 +252,122 @@ class Repository(
         )
     }
 
-    fun getUserPlaylist(uid: Long): Flow<CacheThenNetworkData<UserPlaylist>> = cacheThenNetworkFlow(
-        readCache = {
-            runCatching {
-                db.cachedUserPlaylistQueries.selectByUid(uid).executeAsOneOrNull()
-                    ?.let { json.decodeFromString<UserPlaylist>(it) }
-            }.getOrNull()?.takeIf { it.code == API_SUCCESS_CODE }
-        },
-        fetchNetwork = { fetchAllUserPlaylists(uid) },
-        writeCache = { network ->
-            cache.write(MetadataCacheTable.CachedUserPlaylist, uid, json.encodeToString(network))
-        },
-        onCacheHit = { cache.touch(MetadataCacheTable.CachedUserPlaylist, uid) },
+    internal fun getUserPlaylist(account: NcmAccountRequest): Flow<CacheThenNetworkData<UserPlaylist>> = accountFlow(
+        account, MetadataCacheTable.CachedUserPlaylist, account.uid,
+        read = { db.cachedUserPlaylistQueries.selectByUid(account.uid).executeAsOneOrNull() },
+        decode = { json.decodeFromString<UserPlaylist>(it).takeIf { response -> response.code == API_SUCCESS_CODE && !response.more } },
+        fetch = { fetchAllUserPlaylists(account) },
+        encode = { json.encodeToString(it) },
     )
 
-    private suspend fun fetchAllUserPlaylists(uid: Long): UserPlaylist? = withTimeoutOrNull(60_000) {
+    private suspend fun fetchAllUserPlaylists(account: NcmAccountRequest): UserPlaylist? = withTimeoutOrNull(60_000) {
         val playlists = linkedMapOf<Long, UserPlaylistEach>()
         var offset = 0
-        var more = true
-        while (more) {
-            val page = safeApiCall { api.userPlaylist(uid, limit = 100, offset = offset) }
-                ?.takeIf { it.code == API_SUCCESS_CODE } ?: return@withTimeoutOrNull null
+        repeat(250) {
+            if (!account.isCurrent()) return@withTimeoutOrNull null
+            val page = safeApiCall {
+                api.userPlaylist(account.uid, 100, offset, account.cookie, account.isCurrent)
+            }?.takeIf { it.code == API_SUCCESS_CODE && it.playlist.all { entry -> entry.id > 0 } }
+                ?: return@withTimeoutOrNull null
             val previousSize = playlists.size
             page.playlist.forEach { playlists[it.id] = it }
-            more = page.more
-            // A server ignoring offset or claiming more after an empty page must not loop
-            // forever or replace a complete cache with a partial response.
-            if (more && playlists.size == previousSize) return@withTimeoutOrNull null
+            if (!page.more) return@withTimeoutOrNull UserPlaylist(API_SUCCESS_CODE, false, playlists.values.toList())
+            if (playlists.size == previousSize) return@withTimeoutOrNull null
             offset += page.playlist.size
         }
-        UserPlaylist(code = API_SUCCESS_CODE, more = false, playlist = playlists.values.toList())
+        null
     }
 
     // ── Playlist ──
 
-    fun getPlaylistDetail(id: Long): Flow<CacheThenNetworkData<PlaylistDetail>> = cacheThenNetworkFlow(
-        readCache = {
-            runCatching {
-                db.cachedPlaylistDetailQueries.selectById(id).executeAsOneOrNull()
-                    ?.let { json.decodeFromString<PlaylistDetail>(it) }
-            }.getOrNull()?.takeIf { it.code == API_SUCCESS_CODE }
-        },
-        fetchNetwork = {
-            safeApiCall { api.playlistDetail(id) }
-                ?.takeIf { it.code == API_SUCCESS_CODE }
-        },
-        writeCache = { network ->
-            cache.write(MetadataCacheTable.CachedPlaylistDetail, id, json.encodeToString(network))
-        },
-        onCacheHit = { cache.touch(MetadataCacheTable.CachedPlaylistDetail, id) },
+    private suspend fun catalogRequest() = credentials?.catalogRequest() ?: NcmCatalogRequest()
+
+    private fun <T> catalogFlow(
+        id: Long, table: MetadataCacheTable, read: () -> String?, decode: (String) -> T?,
+        fetch: suspend (NcmCatalogRequest) -> T?, encode: (T) -> String,
+    ): Flow<CacheThenNetworkData<T>> = flow {
+        val request = catalogRequest()
+        if (!request.isCurrent()) return@flow
+        val cached = runCatching {
+            read()?.let { json.decodeFromString<BoundAccountCache>(it) }
+                ?.takeIf { it.uid == request.uid && it.credentialKey == request.credentialKey }
+                ?.let { decode(it.payload) }
+        }.getOrNull()
+        if (cached != null && request.isCurrent()) {
+            emit(CacheThenNetworkData(cached, CacheThenNetworkSource.CACHE))
+            writeCacheBestEffort { cache.touch(table, id) }
+        }
+        if (!request.isCurrent()) return@flow
+        val network = fetch(request) ?: return@flow
+        if (!request.isCurrent()) return@flow
+        writeCacheBestEffort {
+            cache.write(table, id, json.encodeToString(BoundAccountCache(request.uid, request.credentialKey, encode(network))), request.isCurrent)
+        }
+        if (request.isCurrent()) emit(CacheThenNetworkData(network, CacheThenNetworkSource.NETWORK))
+    }.flowOn(Dispatchers.Default)
+
+    fun getPlaylistDetail(id: Long): Flow<CacheThenNetworkData<PlaylistDetail>> = catalogFlow(
+        id, MetadataCacheTable.CachedPlaylistDetail,
+        read = { db.cachedPlaylistDetailQueries.selectById(id).executeAsOneOrNull() },
+        decode = { json.decodeFromString<PlaylistDetail>(it).takeIf { detail -> detail.code == API_SUCCESS_CODE && detail.playlist?.id == id } },
+        fetch = { request -> fetchPlaylistDetail(id, request)?.let { it.copy(playlist = it.playlist?.copy(trackIds = null)) } },
+        // The ID inventory belongs to the fresh detail used while loading tracks; don't duplicate
+        // the entire inventory in the display metadata cache.
+        encode = { json.encodeToString(it) },
     )
 
-    fun getPlaylistTrackAll(id: Long): Flow<CacheThenNetworkData<PlaylistTrackAll>> = cacheThenNetworkFlow(
-        readCache = {
-            runCatching {
-                db.cachedPlaylistTrackAllQueries.selectById(id).executeAsOneOrNull()
-                    ?.let { json.decodeFromString<PlaylistTrackAll>(it) }
-            }.getOrNull()?.takeIf { it.code == API_SUCCESS_CODE }
-        },
-        fetchNetwork = { getPlaylistTrackAllOnce(id) },
-        writeCache = { network ->
-            cache.write(MetadataCacheTable.CachedPlaylistTrackAll, id, json.encodeToString(network))
-        },
-        onCacheHit = { cache.touch(MetadataCacheTable.CachedPlaylistTrackAll, id) },
+    fun getPlaylistTrackAll(id: Long): Flow<CacheThenNetworkData<PlaylistTrackAll>> = catalogFlow(
+        id, MetadataCacheTable.CachedPlaylistTrackAll,
+        read = { db.cachedPlaylistTrackAllQueries.selectById(id).executeAsOneOrNull() },
+        decode = { json.decodeFromString<PlaylistTrackAll>(it).takeIf { page -> page.code == API_SUCCESS_CODE && page.completeTrackCount == page.songs.size } },
+        fetch = { getCompletePlaylist(id, it)?.second },
+        encode = { json.encodeToString(it) },
     )
 
-    /** 一次性网络获取歌单全部曲目（批量下载用，不走缓存流）。 */
-    suspend fun getPlaylistTrackAllOnce(id: Long): PlaylistTrackAll? =
-        safeApiCall { api.playlistTrackAll(id) }?.takeIf { it.code == API_SUCCESS_CODE }
+    private suspend fun fetchPlaylistDetail(id: Long, request: NcmCatalogRequest): PlaylistDetail? =
+        if (!request.isCurrent()) null else safeApiCall { api.playlistDetail(id, request.cookie, request.isCurrent) }
+            ?.takeIf { it.code == API_SUCCESS_CODE && it.playlist?.id == id && request.isCurrent() }
+
+    /** A complete, ordered snapshot only. A failed page cannot become a cached full playlist. */
+    suspend fun getPlaylistTrackAllOnce(id: Long): PlaylistTrackAll? = getCompletePlaylist(id)?.second
+
+    internal suspend fun getCompletePlaylist(id: Long): Pair<PlaylistDetailPlaylist, PlaylistTrackAll>? =
+        getCompletePlaylist(id, catalogRequest())
+
+    private suspend fun getCompletePlaylist(id: Long, request: NcmCatalogRequest): Pair<PlaylistDetailPlaylist, PlaylistTrackAll>? = withTimeoutOrNull(90_000) {
+        val detail = fetchPlaylistDetail(id, request)?.playlist ?: return@withTimeoutOrNull null
+        if (detail.trackCount !in 0..100_000) return@withTimeoutOrNull null
+        val expected = detail.trackCount.toInt()
+        val ids = detail.trackIds?.takeIf { it.size == expected }?.map { it.id }
+        if (ids?.any { it <= 0 } == true || (expected == 0 && !detail.trackIds.isNullOrEmpty())) return@withTimeoutOrNull null
+        val songs = ArrayList<SongDetailSongs>(expected)
+        if (ids != null) {
+            // The detail route already provides the ordered IDs on native and on the standard Web
+            // server. Fetch small song/detail batches instead of re-fetching the playlist per page.
+            for (batch in ids.chunked(200)) {
+                if (!request.isCurrent()) return@withTimeoutOrNull null
+                val page = safeApiCall { api.songDetail(batch.distinct(), request.cookie, request.isCurrent) }
+                    ?.takeIf { it.code == API_SUCCESS_CODE } ?: return@withTimeoutOrNull null
+                val byId = page.songs.associateBy { it.id }
+                if (byId.keys != batch.toSet()) return@withTimeoutOrNull null
+                batch.forEach { songs += byId.getValue(it) }
+            }
+        } else {
+            // Compatibility with servers that omit or cap trackIds. Cursor is the raw wire row count.
+            val seen = mutableSetOf<Long>()
+            while (songs.size < expected) {
+                val limit = minOf(200, expected - songs.size)
+                if (!request.isCurrent()) return@withTimeoutOrNull null
+                val page = safeApiCall { api.playlistTrackAll(id, limit, songs.size, request.cookie, request.isCurrent) }
+                    ?.takeIf { it.code == API_SUCCESS_CODE && it.songs.size in 1..limit }
+                    ?: return@withTimeoutOrNull null
+                if (page.songs.any { it.id <= 0 || !seen.add(it.id) }) return@withTimeoutOrNull null
+                songs += page.songs
+            }
+        }
+        if (!request.isCurrent()) return@withTimeoutOrNull null
+        detail to PlaylistTrackAll(API_SUCCESS_CODE, songs, completeTrackCount = expected)
+    }
 
     /** 上报歌单播放次数（原版播放歌单时调用）。 */
     suspend fun updatePlaylistPlaycount(id: Long): Boolean =
@@ -338,67 +387,28 @@ class Repository(
 
     // ── Recommend ──
 
-    fun getRecommendSongs(
-        uid: Long,
-        readCache: Boolean = true,
-    ): Flow<CacheThenNetworkData<RecommendSongs>> = cacheThenNetworkFlow(
-        readCache = {
-            if (!readCache) {
-                null
-            } else {
-                runCatching {
-                    db.cachedRecommendSongsQueries.select().executeAsOneOrNull()
-                        ?.let { json.decodeFromString<CachedRecommendSongsEntry>(it) }
-                }.getOrNull()
-                    ?.takeIf { it.uid == uid }
-                    ?.value
-                    ?.takeIf { it.code == API_SUCCESS_CODE }
-            }
-        },
-        fetchNetwork = {
-            safeApiCall { api.recommendSongs() }
-                ?.takeIf { it.code == API_SUCCESS_CODE }
-        },
-        writeCache = { network ->
-            cache.write(MetadataCacheTable.CachedRecommendSongs, 0L,
-                json.encodeToString(CachedRecommendSongsEntry(uid, network)),
-            )
-        },
-        onCacheHit = { cache.touch(MetadataCacheTable.CachedRecommendSongs, 0L) },
+    internal fun getRecommendSongs(account: NcmAccountRequest): Flow<CacheThenNetworkData<RecommendSongs>> = accountFlow(
+        account, MetadataCacheTable.CachedRecommendSongs, 0,
+        read = { db.cachedRecommendSongsQueries.select().executeAsOneOrNull() },
+        decode = { json.decodeFromString<RecommendSongs>(it).takeIf { response -> response.code == API_SUCCESS_CODE } },
+        fetch = { safeApiCall { api.recommendSongs(account.cookie, account.isCurrent) }?.takeIf { it.code == API_SUCCESS_CODE } },
+        encode = { json.encodeToString(it) },
     )
 
-    fun getRecommendResource(
-        uid: Long,
-        readCache: Boolean = true,
-    ): Flow<CacheThenNetworkData<RecommendResource>> = cacheThenNetworkFlow(
-        readCache = {
-            if (!readCache) {
-                null
-            } else {
-                runCatching {
-                    db.cachedRecommendResourceQueries.select().executeAsOneOrNull()
-                        ?.let { json.decodeFromString<CachedRecommendResourceEntry>(it) }
-                }.getOrNull()
-                    ?.takeIf { it.uid == uid }
-                    ?.value
-                    ?.takeIf { it.code == API_SUCCESS_CODE }
-            }
-        },
-        fetchNetwork = {
-            safeApiCall { api.recommendResource() }
-                ?.takeIf { it.code == API_SUCCESS_CODE }
-        },
-        writeCache = { network ->
-            cache.write(MetadataCacheTable.CachedRecommendResource, 0L,
-                json.encodeToString(CachedRecommendResourceEntry(uid, network)),
-            )
-        },
-        onCacheHit = { cache.touch(MetadataCacheTable.CachedRecommendResource, 0L) },
+    internal fun getRecommendResource(account: NcmAccountRequest): Flow<CacheThenNetworkData<RecommendResource>> = accountFlow(
+        account, MetadataCacheTable.CachedRecommendResource, 0,
+        read = { db.cachedRecommendResourceQueries.select().executeAsOneOrNull() },
+        decode = { json.decodeFromString<RecommendResource>(it).takeIf { response -> response.code == API_SUCCESS_CODE } },
+        fetch = { safeApiCall { api.recommendResource(account.cookie, account.isCurrent) }?.takeIf { it.code == API_SUCCESS_CODE } },
+        encode = { json.encodeToString(it) },
     )
 
-    /** Account-scoped singleton caches must not survive a cookie/account switch. */
-    suspend fun clearAccountScopedCaches(): Result<Unit> = runCatching {
-        cache.clear(setOf(MetadataCacheTable.CachedRecommendSongs, MetadataCacheTable.CachedRecommendResource))
+    /** Disposable private data is cleared on sign-out, expiry and account switches. */
+    suspend fun clearAccountScopedCaches() {
+        userLevelRequestMutex.withLock {
+            latestAcceptedUserLevel.clear()
+            writeCacheBestEffort { cache.clear(privateAccountTables) }
+        }
     }
 
     // ── Comment ──
@@ -487,8 +497,9 @@ class Repository(
             writeCacheBestEffort { cache.touch(MetadataCacheTable.CachedLyric, id) }
         }
 
-    internal suspend fun cacheExternalTtml(id: Long, ttml: CachedExternalTtml) {
+    internal suspend fun cacheExternalTtml(id: Long, ttml: CachedExternalTtml, canAccess: () -> Boolean = { true }) {
         lyricCacheMutex.withLock {
+            if (!canAccess()) return@withLock
             val current = cachedLyricBundle(id) ?: CachedLyricBundle(version = LYRIC_CACHE_VERSION)
             cache.write(MetadataCacheTable.CachedLyric, id,
                 json.encodeToString(
@@ -497,6 +508,7 @@ class Repository(
                         amllTtml = ttml,
                     ),
                 ),
+                isCurrent = canAccess,
             )
         }
     }
@@ -526,8 +538,9 @@ class Repository(
         }
     }
 
-    internal suspend fun clearExternalTtml(id: Long) {
+    internal suspend fun clearExternalTtml(id: Long, canAccess: () -> Boolean = { true }) {
         lyricCacheMutex.withLock {
+            if (!canAccess()) return@withLock
             val current = cachedLyricBundle(id) ?: return@withLock
             if (current.amllTtml == null) return@withLock
             cache.write(MetadataCacheTable.CachedLyric, id,
@@ -537,6 +550,7 @@ class Repository(
                         amllTtml = null,
                     ),
                 ),
+                isCurrent = canAccess,
             )
         }
     }
@@ -719,29 +733,17 @@ class Repository(
 
     // ── Artist and album ──
 
-    /**
-     * An artist's page: who they are, their top songs and the first page of their albums, fetched
-     * together. Null when the artist itself could not be loaded; the songs and albums may come
-     * back empty on their own.
-     */
-    suspend fun getArtistPage(id: Long): ArtistPage? = coroutineScope {
-        val detail = async { safeApiCall { api.artistDetail(id) }?.takeIf { it.code == API_SUCCESS_CODE } }
-        val songs = async { safeApiCall { api.artistTopSongs(id) }?.takeIf { it.code == API_SUCCESS_CODE } }
-        val albums = async { getArtistAlbums(id, offset = 0) }
-        val profile = detail.await()?.data?.artist?.takeIf { it.id != 0L } ?: return@coroutineScope null
-        val firstAlbums = albums.await()
-        ArtistPage(
-            profile = profile,
-            topSongs = songs.await()?.songs.orEmpty(),
-            albums = firstAlbums?.hotAlbums.orEmpty(),
-            moreAlbums = firstAlbums?.more == true,
-        )
-    }
+    suspend fun getArtistProfile(id: Long): ArtistProfile? =
+        safeApiCall { api.artistDetail(id) }?.takeIf { it.code == API_SUCCESS_CODE }
+            ?.data?.artist?.takeIf { it.id == id }
 
-    /** A page of the artist's albums after the first [offset]. */
+    suspend fun getArtistTopSongs(id: Long): List<SongDetailSongs>? =
+        safeApiCall { api.artistTopSongs(id) }?.takeIf { it.code == API_SUCCESS_CODE }
+            ?.songs?.filter { it.id > 0 }?.distinctBy { it.id }
+
     suspend fun getArtistAlbums(id: Long, offset: Int): ArtistAlbums? =
         safeApiCall { api.artistAlbums(id, ArtistAlbumPageSize, offset) }
-            ?.takeIf { it.code == API_SUCCESS_CODE }
+            ?.takeIf { it.code == API_SUCCESS_CODE && (!it.more || it.hotAlbums.isNotEmpty()) }
 
     suspend fun getAlbum(id: Long): AlbumDetail? =
         safeApiCall { api.album(id) }
@@ -766,8 +768,12 @@ class Repository(
 
     // ── Like ──
 
-    suspend fun like(songId: Long?): Like? {
-        return safeApiCall { api.like(songId) }?.takeIf { it.code == API_SUCCESS_CODE }
+    internal suspend fun like(songId: Long, account: NcmAccountRequest): Like? {
+        if (!account.isCurrent()) return null
+        val verified = getUserAccount(account.cookie, account.isCurrent)
+        if (verified?.code != API_SUCCESS_CODE || verified.account?.id != account.uid || !account.isCurrent()) return null
+        return safeApiCall { api.like(songId, account.cookie, account.isCurrent) }
+            ?.takeIf { it.code == API_SUCCESS_CODE && account.isCurrent() }
     }
 
     suspend fun getLikedSongIds(uid: Long): List<Long> {
@@ -783,11 +789,11 @@ class Repository(
     }
 
     /** Returns null when login is unavailable or the check request is rejected. */
-    suspend fun checkLikedSongIds(songIds: List<Long>): Set<Long>? {
+    suspend fun checkLikedSongIds(songIds: List<Long>, cookie: String? = null, isCurrent: (() -> Boolean)? = null): Set<Long>? {
         require(songIds.isNotEmpty()) { "songIds must not be empty" }
         require(songIds.all { it > 0 }) { "songIds must contain only positive values" }
         val requestedIds = songIds.toSet()
-        return safeApiCall { api.songLikeCheck(requestedIds.toList()) }
+        return safeApiCall { api.songLikeCheck(requestedIds.toList(), cookie, isCurrent) }
             ?.takeIf { it.code == API_SUCCESS_CODE }
             ?.ids
             ?.asSequence()
@@ -795,9 +801,9 @@ class Repository(
             ?.toSet()
     }
 
-    suspend fun isSongLiked(songId: Long): Boolean? {
+    suspend fun isSongLiked(songId: Long, cookie: String? = null, isCurrent: (() -> Boolean)? = null): Boolean? {
         require(songId > 0) { "songId must be positive" }
-        return checkLikedSongIds(listOf(songId))?.contains(songId)
+        return checkLikedSongIds(listOf(songId), cookie, isCurrent)?.contains(songId)
     }
 
     // ── Player status（播放状态持久化，对应原版 Room playerStatus 表）──
@@ -963,15 +969,11 @@ private fun reportDetails(
 )
 
 @Serializable
-private data class CachedRecommendSongsEntry(
-    val uid: Long,
-    val value: RecommendSongs,
-)
+internal data class BoundAccountCache(val uid: Long, val credentialKey: String, val payload: String)
 
-@Serializable
-private data class CachedRecommendResourceEntry(
-    val uid: Long,
-    val value: RecommendResource,
+private val privateAccountTables = setOf(
+    MetadataCacheTable.CachedUserDetail, MetadataCacheTable.CachedUserLevel, MetadataCacheTable.CachedUserPlaylist,
+    MetadataCacheTable.CachedRecommendSongs, MetadataCacheTable.CachedRecommendResource,
 )
 
 /** One page of comments and whether another follows it. */
@@ -983,11 +985,6 @@ data class CommentPage(
 private const val CommentPageSize = 20
 
 /** Everything an artist's page shows on opening. */
-data class ArtistPage(
-    val profile: ArtistProfile,
-    val topSongs: List<SongDetailSongs>,
-    val albums: List<AlbumSummary>,
-    val moreAlbums: Boolean,
-)
+
 
 private const val ArtistAlbumPageSize = 30

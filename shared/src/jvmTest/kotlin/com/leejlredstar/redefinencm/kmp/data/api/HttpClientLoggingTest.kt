@@ -11,10 +11,11 @@ import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertTrue
+import kotlin.test.assertFailsWith
 
 class HttpClientLoggingTest {
     @Test
-    fun urlUserInfoAndQrKeysDoNotEnterRequestLogs() = runBlocking {
+    fun qrKeysDoNotEnterRequestLogsAndConfiguredUserInfoFailsClosed() = runBlocking {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
             createContext("/") { exchange ->
                 val body = "{}".encodeToByteArray()
@@ -24,19 +25,24 @@ class HttpClientLoggingTest {
             start()
         }
         val logged = CopyOnWriteArrayList<String>()
+        val sink = object : Logger { override fun log(message: String) { logged += message } }
+        val unsafe = HttpClientFactory.create(
+            "http://proxy-user:ADDRESS_SECRET@127.0.0.1:${server.address.port}/api/",
+            "127.0.0.1", { "" }, OkHttp, logSink = sink,
+        )
         val client = HttpClientFactory.create(
-            baseUrl = "http://proxy-user:ADDRESS_SECRET@127.0.0.1:${server.address.port}/api/",
-            realIP = "127.0.0.1", cookieProvider = { "" }, engineFactory = OkHttp,
-            logSink = object : Logger { override fun log(message: String) { logged += message } },
+            "http://127.0.0.1:${server.address.port}/api/",
+            "127.0.0.1", { "" }, OkHttp, logSink = sink,
         )
         try {
+            assertFailsWith<IllegalStateException> { unsafe.get("login/qr/check") }
             client.get("login/qr/check") { parameter("key", "PRIVATE_QR_KEY") }.bodyAsText()
             val log = logged.joinToString("\n")
             assertTrue("/api/login/qr/check" in log)
             assertTrue("ADDRESS_SECRET" !in log)
             assertTrue("proxy-user" !in log)
             assertTrue("PRIVATE_QR_KEY" !in log)
-        } finally { client.close(); server.stop(0) }
+        } finally { unsafe.close(); client.close(); server.stop(0) }
     }
 
     @Test

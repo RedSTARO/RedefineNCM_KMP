@@ -186,4 +186,26 @@ class NcmNativeTransportTest {
         assertEquals("MUSIC_U=a+b==; __csrf=xyz", ncmCookieHeader(ncmCookieMap(cookie)))
         assertFailsWith<IllegalArgumentException> { ncmCookieHeader(mapOf("MUSIC_U" to "a\r\nb")) }
     }
+    @Test
+    fun nativePlaylistRouteBatchesAllOneThousandAndOneIds() = runBlocking {
+        val count = 1_001
+        var next = 1
+        val wire = Wire { url, _, _, _ ->
+            fun rows(items: IntRange) = items.joinToString { """{"id":$it}""" }
+            if (url.endsWith("/eapi/v6/playlist/detail")) {
+                ok("""{"code":200,"playlist":{"trackCount":$count,"trackIds":[${rows(1..count)}]}}""")
+            } else {
+                assertTrue(url.endsWith("/eapi/v3/song/detail"))
+                val last = minOf(next + 199, count)
+                val reply = ok("""{"code":200,"songs":[${rows(next..last)}]}""")
+                next = last + 1
+                reply
+            }
+        }
+        val response = dispatcher(wire).execute("playlist/track/all", mapOf("id" to "42"))
+        assertEquals(200, response.status)
+        assertEquals(7, wire.urls.size)
+        val songs = response.body.jsonObject.getValue("songs") as kotlinx.serialization.json.JsonArray
+        assertEquals(count, songs.size)
+    }
 }

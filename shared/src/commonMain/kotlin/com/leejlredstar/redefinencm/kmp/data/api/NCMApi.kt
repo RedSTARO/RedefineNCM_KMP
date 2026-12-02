@@ -6,6 +6,7 @@ import io.ktor.client.call.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
+import io.ktor.util.AttributeKey
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
@@ -154,10 +155,20 @@ private fun HttpRequestBuilder.appendQueryParameters(parameters: List<Pair<Strin
     parameters.forEach { (name, value) -> parameter(name, value) }
 }
 
+internal val NcmAccountRequestGuard = AttributeKey<() -> Boolean>("NcmAccountRequestGuard")
+
 private fun HttpRequestBuilder.appendCredentialCookie(credentialCookie: String?) {
-    credentialCookie?.takeIf(String::isNotBlank)?.let {
-        attributes.put(NcmCredentialCookieAttribute, it)
-    }
+    // null opts into the transport default. An explicit blank must stay anonymous.
+    credentialCookie?.let { attributes.put(NcmCredentialCookieAttribute, it) }
+}
+
+private fun HttpRequestBuilder.appendAccountGuard(isCurrent: (() -> Boolean)?) {
+    isCurrent?.let { attributes.put(NcmAccountRequestGuard, it) }
+}
+
+private fun HttpRequestBuilder.appendAccountCredential(cookie: String?, isCurrent: (() -> Boolean)?) {
+    appendCredentialCookie(cookie)
+    appendAccountGuard(isCurrent)
 }
 
 /**
@@ -168,14 +179,17 @@ class NCMApi(private val client: HttpClient) {
 
     // ── Account ──
 
-    suspend fun userAccount(): UserAccount =
-        client.get("user/account").body()
+    suspend fun userAccount(credentialCookie: String? = null, isCurrent: (() -> Boolean)? = null): UserAccount =
+        client.get("user/account") { appendAccountCredential(credentialCookie, isCurrent) }.body()
 
-    suspend fun userDetail(uid: Long): UserDetail =
-        client.get("user/detail") { parameter("uid", uid) }.body()
+    suspend fun userDetail(uid: Long, credentialCookie: String? = null, isCurrent: (() -> Boolean)? = null): UserDetail =
+        client.get("user/detail") {
+            parameter("uid", uid)
+            appendAccountCredential(credentialCookie, isCurrent)
+        }.body()
 
-    suspend fun userLevel(credentialCookie: String? = null): UserLevelResponse =
-        client.get("user/level") { appendCredentialCookie(credentialCookie) }.body()
+    suspend fun userLevel(credentialCookie: String? = null, isCurrent: (() -> Boolean)? = null): UserLevelResponse =
+        client.get("user/level") { appendAccountCredential(credentialCookie, isCurrent) }.body()
 
     suspend fun userRecord(
         uid: Long,
@@ -224,24 +238,36 @@ class NCMApi(private val client: HttpClient) {
 
     suspend fun vipGrowthPointGetAll(
         credentialCookie: String? = null,
+        isCurrent: (() -> Boolean)? = null,
     ): VipGrowthPointResponse = client.get("vip/growthpoint/getall") {
-        appendCredentialCookie(credentialCookie)
+        appendAccountCredential(credentialCookie, isCurrent)
     }.body()
 
     // ── Playlist ──
 
-    suspend fun userPlaylist(uid: Long, limit: Int = 100, offset: Int = 0): UserPlaylist =
+    suspend fun userPlaylist(uid: Long, limit: Int = 100, offset: Int = 0,
+        credentialCookie: String? = null, isCurrent: (() -> Boolean)? = null,
+    ): UserPlaylist =
         client.get("user/playlist") {
             parameter("uid", uid)
             parameter("limit", limit)
             parameter("offset", offset)
+            appendAccountCredential(credentialCookie, isCurrent)
         }.body()
 
-    suspend fun playlistTrackAll(id: Long): PlaylistTrackAll =
-        client.get("playlist/track/all") { parameter("id", id) }.body()
+    suspend fun playlistTrackAll(id: Long, limit: Int, offset: Int, cookie: String, isCurrent: () -> Boolean): PlaylistTrackAll =
+        client.get("playlist/track/all") {
+            parameter("id", id)
+            parameter("limit", limit)
+            parameter("offset", offset)
+            appendAccountCredential(cookie, isCurrent)
+        }.body()
 
-    suspend fun playlistDetail(id: Long): PlaylistDetail =
-        client.get("playlist/detail") { parameter("id", id) }.body()
+    suspend fun playlistDetail(id: Long, cookie: String? = null, isCurrent: (() -> Boolean)? = null): PlaylistDetail =
+        client.get("playlist/detail") {
+            parameter("id", id)
+            appendAccountCredential(cookie, isCurrent)
+        }.body()
 
     suspend fun playlistUpdatePlaycount(id: Long): PlaylistUpdatePlayCount =
         client.get("playlist/update/playcount") { parameter("id", id) }.body()
@@ -262,9 +288,10 @@ class NCMApi(private val client: HttpClient) {
             parameter("level", level)
         }.body()
 
-    suspend fun songDetail(ids: List<Long>): SongDetail =
+    suspend fun songDetail(ids: List<Long>, cookie: String? = null, isCurrent: (() -> Boolean)? = null): SongDetail =
         client.get("song/detail") {
             parameter("ids", ids.joinToString(","))
+            appendAccountCredential(cookie, isCurrent)
         }.body()
 
     suspend fun songWikiSummary(id: Long): SongWikiSummaryResponse {
@@ -385,11 +412,11 @@ class NCMApi(private val client: HttpClient) {
 
     // ── Recommend ──
 
-    suspend fun recommendSongs(): RecommendSongs =
-        client.get("recommend/songs").body()
+    suspend fun recommendSongs(credentialCookie: String? = null, isCurrent: (() -> Boolean)? = null): RecommendSongs =
+        client.get("recommend/songs") { appendAccountCredential(credentialCookie, isCurrent) }.body()
 
-    suspend fun recommendResource(): RecommendResource =
-        client.get("recommend/resource").body()
+    suspend fun recommendResource(credentialCookie: String? = null, isCurrent: (() -> Boolean)? = null): RecommendResource =
+        client.get("recommend/resource") { appendAccountCredential(credentialCookie, isCurrent) }.body()
 
     // ── Lyric ──
 
@@ -401,16 +428,20 @@ class NCMApi(private val client: HttpClient) {
 
     // ── Like ──
 
-    suspend fun like(id: Long?): Like =
-        client.post("like") { id?.let { parameter("id", it) } }.body()
+    suspend fun like(id: Long, credentialCookie: String, isCurrent: () -> Boolean): Like =
+        client.post("like") {
+            parameter("id", id)
+            appendAccountCredential(credentialCookie, isCurrent)
+        }.body()
 
     suspend fun likelist(uid: Long): LikeList =
         client.post("likelist") { parameter("uid", uid) }.body()
 
-    suspend fun songLikeCheck(ids: List<Long>): SongLikeCheck {
+    suspend fun songLikeCheck(ids: List<Long>, credentialCookie: String? = null, isCurrent: (() -> Boolean)? = null): SongLikeCheck {
         require(ids.isNotEmpty()) { "ids must not be empty" }
         require(ids.all { it > 0 }) { "ids must contain only positive values" }
         return client.get("song/like/check") {
+            appendAccountCredential(credentialCookie, isCurrent)
             parameter(
                 "ids",
                 ids.distinct().joinToString(separator = ",", prefix = "[", postfix = "]"),
@@ -443,9 +474,13 @@ class NCMApi(private val client: HttpClient) {
     // ── Version ──
 
     suspend fun innerVersion(url: String): InnerVersion =
-        client.get(url) {
-            // The account page checks an address before it is saved. The candidate server
-            // must not receive the session belonging to the currently configured server.
+        client.prepareGet(url) {
+            // Never send the stored account to the candidate address.
+            attributes.put(NcmCandidateAddressCheck, Unit)
             attributes.put(NcmCredentialCookieAttribute, "")
-        }.body()
+        }.execute { response ->
+            check(response.status.value in 200..299) { "Version check failed" }
+            val body = checkNotNull(response.readServerBodyAtMost(64 * 1024)) { "Version response too large" }
+            ApiJson.decodeFromString<InnerVersion>(body)
+        }
 }

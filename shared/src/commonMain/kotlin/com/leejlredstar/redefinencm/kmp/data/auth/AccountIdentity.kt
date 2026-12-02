@@ -38,7 +38,7 @@ class QQAccountIdentitySource(private val api: QQMusicApi) : AccountIdentitySour
             val number = AccountIdentity(name = account.musicId.toString())
             emit(number)
             val encryptUin = account.encryptUin.takeIf(String::isNotBlank) ?: return@transformLatest
-            val profile = api.userHomepage(encryptUin)?.baseInfo ?: return@transformLatest
+            val profile = api.userHomepage(encryptUin, expectedCredential = stored.trim())?.baseInfo ?: return@transformLatest
             if (profile.name.isNotBlank()) {
                 emit(AccountIdentity(profile.name, profile.avatar.takeIf(String::isNotBlank)))
             }

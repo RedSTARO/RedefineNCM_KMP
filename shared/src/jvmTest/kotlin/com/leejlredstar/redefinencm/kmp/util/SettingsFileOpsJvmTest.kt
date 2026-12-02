@@ -42,4 +42,22 @@ class SettingsFileOpsJvmTest {
         assertEquals("kept", folder.resolve("inside").readText())
         assertEquals(listOf("taken.json"), directory.list()!!.toList())
     }
+    @Test
+    fun streamBudgetCountsBytesAndRejectsInvalidUtf8() {
+        val text = "aé🙂"
+        val bytes = text.encodeToByteArray()
+        assertEquals(text, bytes.inputStream().readSettingsJson(bytes.size))
+        assertTrue(runCatching { bytes.inputStream().readSettingsJson(bytes.size - 1) }.isFailure)
+        assertTrue(runCatching { byteArrayOf(0xC3.toByte()).inputStream().readSettingsJson() }.isFailure)
+    }
+
+    @Test
+    fun oversizedFilesAreRejectedAndOversizedWritesLeaveTheOldBackupIntact() {
+        val target = directory.resolve("backup.json").apply { writeText("old") }
+        val large = directory.resolve("large.json")
+        java.io.RandomAccessFile(large, "rw").use { it.setLength(MAX_SETTINGS_BACKUP_BYTES.toLong() + 1) }
+        assertTrue(readSettingsFile(large).isFailure)
+        assertTrue(writeSettingsFileAtomically(target, "é".repeat(MAX_SETTINGS_BACKUP_BYTES / 2 + 1)).isFailure)
+        assertEquals("old", target.readText())
+    }
 }

@@ -66,6 +66,7 @@ object IosLiveActivity : LyricSurface {
         isPlaying: Boolean,
         positionMs: Long,
         durationMs: Long,
+        trackId: String?,
     ) {
         val received = lyricPayloadOf(
             title = title,
@@ -86,6 +87,7 @@ object IosLiveActivity : LyricSurface {
         // The widget moves the progress bar itself: a position it already shows is not sent.
         if (
             last != null && sinceLastMs != null && lyricIsTitle == lastLyricIsTitle &&
+            trackId == _liveActivityData.value?.trackId &&
             isRedundantTimedUpdate(last, payload, sinceLastMs)
         ) return
         lastPayload = payload
@@ -103,6 +105,7 @@ object IosLiveActivity : LyricSurface {
             durationMs = payload.durationMs,
             lyricIsTitle = lyricIsTitle,
             timestamp = currentTimeMillis(),
+            trackId = trackId,
         )
     }
 
@@ -140,6 +143,7 @@ data class LiveActivityData(
     /** [currentLyric] is the title, standing in because the track has no line at this moment. */
     val lyricIsTitle: Boolean,
     val timestamp: Long,
+    val trackId: String?,
 )
 
 

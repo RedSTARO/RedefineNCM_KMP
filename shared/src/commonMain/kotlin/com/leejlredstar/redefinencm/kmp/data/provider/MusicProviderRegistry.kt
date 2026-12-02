@@ -168,15 +168,16 @@ class MusicProviderRegistry(
             .filter { it.id in offsets }
             .map { provider ->
                 provider to async {
-                    providerCall { provider.search(keyword, limit, offsets.getValue(provider.id)) }
+                    providerCall { provider.searchPage(keyword, limit, offsets.getValue(provider.id)) }
                 }
             }
             .map { (provider, deferred) ->
                 val outcome = deferred.await()
                 ProviderSearchResults(
                     provider = provider.id,
-                    tracks = outcome.getOrDefault(emptyList()),
+                    tracks = outcome.getOrNull()?.tracks?.distinctBy { it.id }.orEmpty(),
                     failed = outcome.isFailure,
+                    nextOffset = outcome.getOrNull()?.nextOffset,
                 )
             }
     }
@@ -220,6 +221,7 @@ data class ProviderSearchResults(
      * to a user with two accounts.
      */
     val failed: Boolean = false,
+    val nextOffset: Int? = null,
 )
 
 /**

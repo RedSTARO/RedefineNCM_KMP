@@ -4,6 +4,7 @@ import com.leejlredstar.redefinencm.kmp.data.PersistedMediaItem
 import com.leejlredstar.redefinencm.kmp.data.PlayerStatus
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -53,6 +54,55 @@ class PlayerStatusRestorerTest {
 
         val failure = assertIs<PlayerStatusRestoreState.Failed>(restorer.awaitRestored())
         assertEquals("settings unreadable", failure.message)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun failedQueueReadNeverExposesReadyAndConcurrentRetrySharesOneAttempt() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val unblock = CompletableDeferred<Unit>()
+        var reads = 0
+        var readyCalls = 0
+        val player = InMemoryPlatformPlayer(scope = backgroundScope)
+        val restorer = PlayerStatusRestorer(
+            awaitSettings = {}, playerProvider = { player },
+            statusLoader = {
+                if (++reads == 1) Result.failure(IllegalStateException("temporary read failure"))
+                else { unblock.await(); Result.success(null) }
+            },
+            onReady = { readyCalls += 1 }, playerDispatcher = dispatcher, workerDispatcher = dispatcher,
+        )
+        assertIs<PlayerStatusRestoreState.Failed>(restorer.awaitRestored())
+        assertEquals(0, readyCalls)
+        assertEquals(1, reads)
+        val a = async(dispatcher) { restorer.awaitRestored(retryFailed = true) }
+        val b = async(dispatcher) { restorer.awaitRestored(retryFailed = true) }
+        unblock.complete(Unit)
+        assertIs<PlayerStatusRestoreState.Restored>(a.await())
+        assertEquals(a.await(), b.await())
+        assertEquals(2, reads)
+        assertEquals(1, readyCalls)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun failurePublishingReadyDoesNotReapplyTheQueueOnRetry() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        var reads = 0
+        var readyCalls = 0
+        val player = InMemoryPlatformPlayer(scope = backgroundScope)
+        val status = PlayerStatus(playlist = listOf(PersistedMediaItem(id = "1", title = "track", artist = "artist")))
+        val restorer = PlayerStatusRestorer(
+            awaitSettings = {}, playerProvider = { player },
+            statusLoader = { reads++; Result.success(status) },
+            onReady = { check(++readyCalls > 1) { "temporary initialization failure" } },
+            playerDispatcher = dispatcher, workerDispatcher = dispatcher,
+        )
+        assertIs<PlayerStatusRestoreState.Failed>(restorer.awaitRestored())
+        assertEquals("1", player.queueSnapshot.value.currentMedia?.id)
+        assertIs<PlayerStatusRestoreState.Restored>(restorer.awaitRestored(retryFailed = true))
+        assertEquals(1, reads)
+        assertEquals(2, readyCalls)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

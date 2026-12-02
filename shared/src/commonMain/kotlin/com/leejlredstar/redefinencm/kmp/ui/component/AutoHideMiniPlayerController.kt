@@ -142,6 +142,7 @@ fun AutoHideMiniPlayerController(
     player: PlatformPlayer = koinInject(),
     islandModifier: Modifier = Modifier,
     lyricArtworkAccent: ArtworkAccent? = null,
+    routeActive: Boolean = true,
 ) {
     val nowPlaying = rememberNowPlayingUiState(player, viewModel)
     val outputVolume by player.volume.collectAsState()
@@ -162,7 +163,8 @@ fun AutoHideMiniPlayerController(
     val sheets = rememberTransportSheetsState()
     var lyricDetailsMediaId by rememberSaveable { mutableStateOf<String?>(null) }
     var islandHasFocus by remember { mutableStateOf(false) }
-    val islandHasKeyboardFocus = android && islandHasFocus && LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    val islandHasKeyboardFocus = islandHasFocus && LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    LaunchedEffect(routeActive) { if (!routeActive) sheets.dismiss() }
     val seekInteractionSource = remember { MutableInteractionSource() }
     val seekDragged by seekInteractionSource.collectIsDraggedAsState()
     val seekPressed by seekInteractionSource.collectIsPressedAsState()
@@ -228,7 +230,7 @@ fun AutoHideMiniPlayerController(
     }
 
     val drawsController = visible || showCollapsedWhenHidden
-    val sheetVisible = sheets.anyOpen
+    val sheetVisible = routeActive && sheets.anyOpen
     val interactionSurfaceVisible = sheetVisible || showLyricDetails
     val overlayActive = drawsController || interactionSurfaceVisible
     DisposableEffect(overlayActive) {
@@ -267,7 +269,8 @@ fun AutoHideMiniPlayerController(
                 .padding(bottom = 8.dp)
                 .then(islandModifier)
                 .hoverable(islandHoverSource)
-                .then(if (android) Modifier.onFocusChanged { islandHasFocus = it.hasFocus }.focusGroup() else Modifier),
+                .onFocusChanged { islandHasFocus = it.hasFocus }
+                .focusGroup(),
             contentAlignment = Alignment.BottomCenter,
             transitionSpec = {
                 fullLyricControllerTransform(
@@ -365,16 +368,18 @@ fun AutoHideMiniPlayerController(
             }
         }
 
-        TransportSheets(
-            state = sheets,
-            nowPlaying = nowPlaying,
-            accentPalette = accentPalette,
-            viewModel = viewModel,
-            onSeekClick = { index ->
-                viewModel.onSeekClick(index)
-                reveal()
-            },
-        )
+        if (routeActive) {
+            TransportSheets(
+                state = sheets,
+                nowPlaying = nowPlaying,
+                accentPalette = accentPalette,
+                viewModel = viewModel,
+                onSeekClick = { index ->
+                    viewModel.onSeekClick(index)
+                    reveal()
+                },
+            )
+        }
     }
 }
 
@@ -1077,10 +1082,8 @@ private fun CollapsedProgressController(
                 )
             }
             .onKeyEvent { event ->
-                if (event.type != KeyEventType.KeyUp) {
-                    false
-                } else if (event.key == Key.Enter || event.key == Key.Spacebar) {
-                    onReveal()
+                if (event.key == Key.Enter || event.key == Key.NumPadEnter || event.key == Key.Spacebar) {
+                    if (event.type == KeyEventType.KeyUp) onReveal()
                     true
                 } else {
                     false

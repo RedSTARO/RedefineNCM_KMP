@@ -4,6 +4,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -58,6 +59,29 @@ class BeatTrackingTest {
         }
     }
 
+    @Test
+    fun invalidModelTensorIsRejectedBeforeGridFitting() = runTest {
+        val mel = MelFrames(1, FloatArray(BeatModelFeatures.MEL_BINS))
+        for (bad in listOf(FloatArray(2), FloatArray(1_500) { Float.NaN }, FloatArray(1_500) { Float.POSITIVE_INFINITY })) {
+            val model = object : BeatActivationModel {
+                override val accelerator = InferenceAccelerator.GPU
+                override val deviceLabel = "mock"
+                override suspend fun infer(spectrogram: FloatArray) = bad
+                override fun close() {}
+            }
+            assertFailsWith<IllegalArgumentException> { runBeatModel(model, mel) }
+        }
+    }
+
+    @Test
+    fun nonFiniteLogitsDoNotCreateOrSuppressEvents() {
+        val result = pickBeatEvents(BeatActivations(
+            floatArrayOf(Float.NaN, Float.POSITIVE_INFINITY, 1f), FloatArray(3) { Float.NaN },
+        ))
+        assertEquals(listOf(0.04), result.beats.toList())
+        assertTrue(result.downbeats.isEmpty())
+    }
+
     private fun logitsWithPeaks(frames: Int, peaks: List<Int>): FloatArray =
         FloatArray(frames) { -5f }.also { logits -> peaks.forEach { logits[it] = 3f } }
 
@@ -93,6 +117,16 @@ class BeatTrackingTest {
         // The downbeat at or after 61.0 s is 62.2 s: downbeats sit at 60.2 + 2k.
         assertTrue(abs(grid.downbeatAtOrAfterMs(61_000.0) - 62_200.0) < 20.0)
         assertTrue(abs(grid.downbeatAtOrBeforeMs(61_000.0) - 60_200.0) < 20.0)
+    }
+
+    @Test
+    fun sparseDownbeatsDoNotProveFourBeatMeter() {
+        val beats = DoubleArray(60) { it * 0.5 }
+        val grid = assertNotNull(fitBeatGrid(BeatEvents(beats, doubleArrayOf(0.0, 6.0, 12.0)), 0, 0, 29_500))
+        assertEquals(0.0, grid.downbeatConfidence)
+        val triple = assertNotNull(fitBeatGrid(BeatEvents(beats, DoubleArray(20) { it * 1.5 }), 0, 0, 29_500))
+        assertEquals(3, triple.beatsPerBar)
+        assertTrue(triple.downbeatConfidence > 0.9)
     }
 
     @Test

@@ -84,6 +84,7 @@ object DesktopLyricWindow : WindowedLyricSurface {
         isPlaying: Boolean,
         positionMs: Long,
         durationMs: Long,
+        trackId: String?,
     ) {
         // Deliberately not asSingleLineSurface(): this window draws the title, the artist and
         // the lyric on separate lines, so substituting the title for a blank lyric line would
@@ -105,6 +106,7 @@ object DesktopLyricWindow : WindowedLyricSurface {
             nextLyric = payload.nextLyric,
             artworkUri = payload.artworkUri,
             isPlaying = payload.isPlaying,
+            trackId = trackId,
         )
         latestLyricData = data
         latestProgress = FloatingLyricProgress(
@@ -121,9 +123,11 @@ object DesktopLyricWindow : WindowedLyricSurface {
         // floating window (artwork, gradients, lyric transitions and controls).
         if (_floatingLyricData.value != data) _floatingLyricData.value = data
         if (_playbackProgress.value != progress) _playbackProgress.value = progress
-        val trackKey = "${data.title}\u0000${data.artist}\u0000${data.artworkUri}"
-        if (trackKey != currentTrackKey) currentTrackKey = trackKey
-        if (dismissedTrackKey != trackKey) _isWindowVisible.value = true
+        if (data.trackId != currentTrackKey) {
+            currentTrackKey = data.trackId
+            dismissedTrackKey = null
+        }
+        _isWindowVisible.value = data.trackId == null || dismissedTrackKey != data.trackId
     }
 
     @Synchronized
@@ -172,6 +176,7 @@ data class FloatingLyricData(
     val nextLyric: String,
     val artworkUri: String,
     val isPlaying: Boolean,
+    val trackId: String? = null,
 )
 
 data class FloatingLyricProgress(

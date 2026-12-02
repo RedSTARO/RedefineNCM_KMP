@@ -2,7 +2,11 @@
 
 package com.leejlredstar.redefinencm.kmp.util
 
+import com.leejlredstar.redefinencm.kmp.player.trustedIosArtworkPath
 import kotlinx.coroutines.CancellationException
+import platform.posix.fileno
+import platform.posix.ftruncate
+import platform.posix.symlink
 import platform.Foundation.NSFileManager
 import platform.Foundation.NSTemporaryDirectory
 import platform.Foundation.NSURL
@@ -118,6 +122,54 @@ class IosDownloadPublicationTest {
         val scan = assertIs<DownloadScanResult.Success>(scanIosDownloadedSongs { directory })
         assertEquals(listOf(1L), scan.snapshots.map { it.id })
         assertEquals(5L, scan.snapshots.single().sizeBytes)
+    }
+
+    @Test
+    fun deleteKeepsUnrelatedFilesAndDirectoriesAndCanRemoveEmptyAudio() {
+        write("1.flac", "")
+        write("1.txt", "unrelated")
+        write("1.cover.png", "sidecar")
+        check(files.createDirectoryAtPath("$directory/1.mp3", true, null, null))
+        assertTrue(deleteIosDownloadedSong(directory, 1L))
+        assertFalse(exists("1.flac"))
+        assertTrue(exists("1.mp3"))
+        assertContent("1.txt", "unrelated")
+        assertContent("1.cover.png", "sidecar")
+    }
+
+    @Test
+    fun persistedOwnershipRejectsCancelledAndSupersededAttemptsAcrossInstances() {
+        val owner = IosDownloadOwner.create("1.mp3")
+        val newer = IosDownloadOwner.create("1.flac")
+        val records = IosDownloadOwnership { "$directory/index" }
+        records.claim(owner)
+        val relaunchedRecords = IosDownloadOwnership { "$directory/index" }
+        assertTrue(relaunchedRecords.owns(owner))
+        assertEquals(owner, IosDownloadOwner.parse(owner.description))
+        assertEquals(null, IosDownloadOwner.parse("1.mp3"))
+        records.claim(newer)
+        records.retire(owner)
+        assertFalse(relaunchedRecords.owns(owner))
+        assertTrue(relaunchedRecords.owns(newer))
+        records.discard(1L)
+        assertFalse(relaunchedRecords.owns(newer))
+    }
+
+    @Test
+    fun localArtworkPathsAndAssetSizeAreBounded() {
+        val cover = write("1.cover.png", "1234")
+        val path = cover.path!!
+        assertEquals(path, trustedIosArtworkPath(cover.absoluteString!!, 1L, directory))
+        assertEquals(null, trustedIosArtworkPath(cover.absoluteString!!, 2L, directory))
+        assertEquals(null, trustedIosArtworkPath(cover.absoluteString!!, 1L, "$directory/other"))
+        assertEquals("1234", readIosAsset(path, 4).decodeToString())
+        assertFailsWith<IllegalStateException> { readIosAsset(path, 3) }
+        val link = "$directory/1.cover.webp"
+        check(symlink(path, link) == 0)
+        assertFailsWith<IllegalStateException> { readIosAsset(link) }
+        val handle = fopen("$directory/oversized", "wb") ?: error("Cannot create sparse fixture")
+        try { check(ftruncate(fileno(handle), (1L shl 32) + 8L) == 0) } finally { fclose(handle) }
+        assertFailsWith<IllegalStateException> { readIosAsset("$directory/oversized") }
     }
 
     private fun exists(name: String) = files.fileExistsAtPath("$directory/$name")

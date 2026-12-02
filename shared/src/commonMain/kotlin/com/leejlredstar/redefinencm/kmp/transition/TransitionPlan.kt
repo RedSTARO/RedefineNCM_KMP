@@ -197,7 +197,7 @@ object TransitionPlanner {
 
         val outEnd = audibleEnd ?: outgoingDurationMs
         val inStart = audibleStart ?: 0L
-        if (capability == TransitionCapability.TEMPO_MATCHED) {
+        if (capability == TransitionCapability.TEMPO_MATCHED && audibleEnd != null && audibleStart != null) {
             beatMatched(outgoingMediaId, incomingMediaId, tail, head, outEnd, inStart, incomingDurationMs)?.let {
                 val local = tail?.gridSource == BeatGridSource.LOCAL_RHYTHM || head?.gridSource == BeatGridSource.LOCAL_RHYTHM
                 return PlannedTransition(it, if (local) TransitionPlanReason.LOCAL_RHYTHM_MATCHED else TransitionPlanReason.BEAT_MATCHED)
@@ -210,18 +210,21 @@ object TransitionPlanner {
             keysClash -> 4_000L
             else -> 6_000L
         }
-        val overlap = limitOverlap(wantedOverlap, outgoingDurationMs, incomingDurationMs)
-        var start = (outEnd - overlap).coerceAtLeast(0L)
-        val outGrid = tail?.grid?.takeIf { it.confidence >= MIN_GRID_CONFIDENCE }
+        var entry = inStart
+        val inGrid = head?.grid?.takeIf { audibleStart != null && it.hasConfidentFourBeatMeter() }
+        if (inGrid != null) {
+            val onBeat = inGrid.downbeatAtOrAfterMs(inStart.toDouble()).toLong()
+            if (onBeat - inStart <= 1_000L && (incomingDurationMs <= 0L || onBeat < incomingDurationMs)) entry = onBeat
+        }
+        val incomingRemaining = incomingDurationMs.takeIf { it > 0 }?.let { (it - entry).coerceAtLeast(0L) }
+        val overlap = minOf(limitOverlap(wantedOverlap, outgoingDurationMs, incomingDurationMs),
+            outEnd, incomingRemaining ?: Long.MAX_VALUE)
+        if (overlap < 500L) return PlannedTransition(null, TransitionPlanReason.TRACK_TOO_SHORT)
+        var start = outEnd - overlap
+        val outGrid = tail?.grid?.takeIf { audibleEnd != null && it.hasConfidentFourBeatMeter() }
         if (outGrid != null) {
             val onBeat = outGrid.downbeatAtOrBeforeMs(start.toDouble()).toLong()
             if (start - onBeat <= outGrid.barMs && onBeat >= tail.startMs) start = onBeat
-        }
-        var entry = inStart
-        val inGrid = head?.grid?.takeIf { it.confidence >= MIN_GRID_CONFIDENCE }
-        if (inGrid != null) {
-            val onBeat = inGrid.downbeatAtOrAfterMs(inStart.toDouble()).toLong()
-            if (onBeat - inStart <= 1_000L) entry = onBeat
         }
         val reason = when {
             analysisStatus == TransitionAnalysisStatus.PENDING -> TransitionPlanReason.ANALYSIS_PENDING
@@ -246,12 +249,7 @@ object TransitionPlanner {
     ): TransitionPlan? {
         val outGrid = tail?.grid ?: return null
         val inGrid = head?.grid ?: return null
-        // Getting the pulse to line up does not align the following downbeats in mixed meter.
-        if (outGrid.beatsPerBar != inGrid.beatsPerBar) return null
-        if (outGrid.confidence < MIN_GRID_CONFIDENCE || inGrid.confidence < MIN_GRID_CONFIDENCE) return null
-        if (outGrid.downbeatConfidence < MIN_DOWNBEAT_CONFIDENCE ||
-            inGrid.downbeatConfidence < MIN_DOWNBEAT_CONFIDENCE
-        ) return null
+        if (!outGrid.hasConfidentFourBeatMeter() || !inGrid.hasConfidentFourBeatMeter()) return null
         val rate = tempoRatio(outGrid, inGrid) ?: return null
         if (abs(rate - 1.0) > MAX_TEMPO_CHANGE) return null
 
@@ -269,7 +267,8 @@ object TransitionPlanner {
             val start = outGrid.downbeatAtOrBeforeMs(outEnd - overlapWall * rate).toLong()
             val rampStart = (start - 2 * outGrid.barMs).toLong()
             val fitsOutgoing = rampStart >= tail.startMs && start >= 0L
-            val fitsIncoming = entry + overlapWall <= head.endMs
+            val incomingEnd = incomingDurationMs.takeIf { it > 0L }?.let { minOf(it, head.endMs) } ?: head.endMs
+            val fitsIncoming = entry + overlapWall <= incomingEnd
             if (fitsOutgoing && fitsIncoming) {
                 return TransitionPlan(
                     outgoingMediaId = outgoingMediaId,
@@ -288,6 +287,11 @@ object TransitionPlanner {
         }
         return null
     }
+
+    private fun BeatGrid.hasConfidentFourBeatMeter(): Boolean = beatsPerBar == 4 &&
+        anchorMs.isFinite() && periodMs > 0.0 && periodMs.isFinite() &&
+        confidence.isFinite() && confidence >= MIN_GRID_CONFIDENCE &&
+        downbeatConfidence.isFinite() && downbeatConfidence >= MIN_DOWNBEAT_CONFIDENCE
 
     private fun keysClash(a: MusicalKey?, b: MusicalKey?): Boolean {
         if (a == null || b == null) return false

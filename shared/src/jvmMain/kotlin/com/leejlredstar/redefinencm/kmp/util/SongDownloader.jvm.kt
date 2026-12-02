@@ -11,6 +11,7 @@ import java.io.OutputStream
 import java.net.URI
 import java.net.HttpURLConnection
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption
 import kotlin.coroutines.coroutineContext
 
@@ -38,15 +39,18 @@ internal suspend fun downloadSongToDirectory(
 
     if (!dir.exists() && !dir.mkdirs()) error(strings.downloadFolderCreateFailed)
 
-    val extension = extensionFromUrl(item.url)
+    val extension = managedAudioExtensionFromUrl(item.url)
     val target = File(dir, "${item.id}.$extension")
-    if (target.isFile && target.length() > 0) {
+    check(!Files.exists(target.toPath(), NOFOLLOW_LINKS) || isJvmRegularFile(target)) {
+        strings.downloadNameTaken(target.name)
+    }
+    if (isJvmRegularFile(target) && target.length() > 0) {
         onProgress(target.length(), target.length())
         if (!onReadyToPublish()) throw CancellationException(strings.downloadCanceledNotSaved)
         return@withContext DownloadedSongFile(fileName = target.name, uri = target.toURI().toString())
     }
 
-    val partFile = File(dir, "${target.name}.part")
+    val partFile = Files.createTempFile(dir.toPath(), ".${target.name}.", ".part").toFile()
     try {
         val connection = URI(item.url).toURL().openConnection().apply {
             connectTimeout = 15_000

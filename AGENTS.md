@@ -951,9 +951,11 @@ name (`UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace`, decided 20
 download can be copied out; the database is in `Library/Application Support/databases` and is not.
 
 **Device backups carry everything (decided 2026-10-21).** An Android or iOS device backup and a
-transfer to a new device take all of the app's data: settings including the NetEase and QQ
-credentials, the database with its caches, and downloads. Nothing is excluded from backup, and
-the credentials stay in the settings store rather than moving to the Keychain.
+transfer to a new device are intended to carry the app's data: settings including the NetEase and QQ
+credentials, the database with its caches, and downloads. Nothing is excluded by the app; the
+credentials stay in the settings store rather than moving to the Keychain. Android opts in with
+`allowBackup`; transport quotas, device policy and the OS's handling of public MediaStore files still
+apply. This policy does not apply to the app's shareable settings exports, which omit credentials.
 
 Playback has two stacked full-screen surfaces and one lyric renderer. `MiniNowPlayingBar`, the
 Desktop rail's now-playing action, and OS/deep-link now-playing requests open

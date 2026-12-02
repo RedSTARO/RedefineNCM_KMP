@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlin.concurrent.Volatile
+import kotlinx.coroutines.withContext
 
 /**
  * The state machine every SMS-code login shares: take a phone number, ask for a code, hold the
@@ -56,12 +56,13 @@ class PhoneCodeLoginFlow(
 
     private var countdown: Job? = null
     private var request: Job? = null
-    @Volatile private var generation = 0
+    private var attempt: LoginAttempt? = null
+    private var challengeGuard: (() -> Boolean)? = null
 
     fun setPhone(value: String) {
         if (_busy.value || _success.value) return
         if (value.filter(Char::isDigit) != _phone.value.filter(Char::isDigit)) {
-            _codeSent.value = false
+            cancel()
             _code.value = ""
             _message.value = ""
         }
@@ -89,15 +90,21 @@ class PhoneCodeLoginFlow(
             return
         }
         if (!canSendCode) return
+        val token = host.attempts.begin { reset() }
+        attempt = token
+        _codeSent.value = false
         _busy.value = true
-        val myGeneration = generation
-        request = host.scope.launch(networkDispatcher) {
+        request = host.scope.launch {
             _error.value = ""
             try {
-                val answer = method.sendCode(phone)
+                val guard = host.captureCommitGuard() ?: return@launch
+                if (!token.isCurrent || !guard()) return@launch
+                val answer = withContext(networkDispatcher + LoginRequestGuard { token.isCurrent && guard() }) { method.sendCode(phone) }
                 currentCoroutineContext().ensureActive()
+                if (!token.isCurrent || !guard()) return@launch
                 when (answer) {
                     PhoneCodeSend.Sent -> {
+                        challengeGuard = guard
                         _codeSent.value = true
                         _message.value = strings.verificationCodeSent(phone)
                         startCountdown()
@@ -111,12 +118,12 @@ class PhoneCodeLoginFlow(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: LoginMethodException) {
-                if (myGeneration == generation) _error.value = e.message ?: strings.unknownError
+                if (token.isCurrent) _error.value = e.message ?: strings.unknownError
             } catch (e: Exception) {
                 // Request exceptions can include phone numbers, verification codes or cookies.
-                if (myGeneration == generation) _error.value = strings.networkError
+                if (token.isCurrent) _error.value = strings.networkError
             } finally {
-                if (myGeneration == generation) _busy.value = false
+                if (token.isCurrent) _busy.value = false
             }
         }
     }
@@ -126,40 +133,51 @@ class PhoneCodeLoginFlow(
         val phone = normalizedPhone() ?: return
         if (!canVerify) return
         val code = _code.value
+        val token = attempt?.takeIf { it.isCurrent } ?: return
+        val guard = challengeGuard ?: return
+        if (!guard()) { cancel(); return }
         _busy.value = true
-        val myGeneration = generation
-        request = host.scope.launch(networkDispatcher) {
+        request = host.scope.launch {
             _error.value = ""
             try {
-                val answer = method.verify(phone, code)
+                val answer = withContext(networkDispatcher + LoginRequestGuard { token.isCurrent && guard() }) { method.verify(phone, code) }
                 currentCoroutineContext().ensureActive()
+                if (!token.isCurrent || !guard()) return@launch
                 when (answer) {
-                    is PhoneCodeVerify.Confirmed -> host.persist(answer.credential)
+                    is PhoneCodeVerify.Confirmed -> host.persist(answer.credential) { token.isCurrent && guard() }
                         .also { currentCoroutineContext().ensureActive() }
-                        .onSuccess {
-                            _message.value = strings.signInSucceeded
-                            _success.value = true
-                            host.onSignedIn()
+                        .onSuccess { committed ->
+                            if (committed && token.isCurrent) {
+                                _message.value = strings.signInSucceeded
+                                _success.value = true
+                                host.onSignedIn(token)
+                            }
                         }
                         .onFailure {
-                            _error.value = strings.credentialSaveFailed
+                            if (token.isCurrent) _error.value = strings.credentialSaveFailed
                         }
                     is PhoneCodeVerify.Failed -> _error.value = answer.message
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: LoginMethodException) {
-                if (myGeneration == generation) _error.value = e.message ?: strings.unknownError
+                if (token.isCurrent) _error.value = e.message ?: strings.unknownError
             } catch (e: Exception) {
-                if (myGeneration == generation) _error.value = strings.networkError
+                if (token.isCurrent) _error.value = strings.networkError
             } finally {
-                if (myGeneration == generation) _busy.value = false
+                if (token.isCurrent) _busy.value = false
             }
         }
     }
 
     fun cancel() {
-        generation += 1
+        attempt?.cancel()
+        reset()
+    }
+
+    private fun reset() {
+        attempt = null
+        challengeGuard = null
         request?.cancel()
         request = null
         countdown?.cancel()
@@ -167,6 +185,9 @@ class PhoneCodeLoginFlow(
         _resendInSeconds.value = 0
         _busy.value = false
         _codeSent.value = false
+        _message.value = ""
+        _error.value = ""
+        _success.value = false
     }
 
     /** Digits only, long enough to be a number; null otherwise. Country codes are the method's. */

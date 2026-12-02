@@ -144,6 +144,21 @@ class DeckMixerTest {
         assertTrue(left.all { it < 1e-3f }, "outgoing still audible after the blend")
     }
 
+    @Test
+    fun anIncomingDeckThatEndsEarlyIsNeverPublished() {
+        val rate = 44_100
+        val outgoing = clickTrack("out.wav", rate, 8, 480, 0)
+        val preview = clickTrack("preview.wav", rate, 1, 500, 1)
+        val clock = PlaybackClock(rate)
+        DeckMixer(FfmpegAudioSource.open(outgoing.toURI().toString()), "out", 0L, clock).use { mixer ->
+            mixer.armedPlan = TransitionPlan("out", "preview", TransitionKind.CROSSFADE,
+                1_000, 1_000, 0, 6_000, 1.0, 3_000)
+            assertEquals(rate * 8L, mixer.renderTo(rate * 9L, FloatArray(2_048 * 2), preview))
+            assertEquals("out", clock.at(rate * 7L)?.mediaId)
+            assertEquals("out", mixer.audibleMediaId)
+        }
+    }
+
     /** Renders until [until] frames, offering the incoming track whenever the mixer asks. */
     private fun DeckMixer.renderTo(until: Long, block: FloatArray, incoming: File?): Long {
         var frames = 0L

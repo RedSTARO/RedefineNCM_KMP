@@ -32,11 +32,12 @@ class LocalMediaAssets(
     suspend fun saveLyrics(
         songId: Long,
         document: LyricDocument,
+        canPublish: () -> Boolean,
     ): LocalMediaAssetSnapshot {
         require(songId > 0L) { "songId must be positive" }
         val files = document.toOriginalLyricSidecars(songId)
         require(files.isNotEmpty()) { strings.lyricsNoOriginalContent }
-        LocalMediaAssetStorage.replaceLyrics(songId, files)
+        LocalMediaAssetStorage.replaceLyrics(songId, files, canPublish)
         val snapshot = LocalMediaAssetStorage.inspect(songId)
         check(snapshot.lyricFormat != null && snapshot.lyricFileName != null) {
             strings.lyricsFileUnreadableAfterWrite
@@ -52,6 +53,7 @@ class LocalMediaAssets(
     suspend fun loadLyrics(
         query: LyricQuery,
         source: LyricSource,
+        canRead: () -> Boolean,
     ): LyricDocument? {
         val songId = query.songId
         val requestedFiles = when (source) {
@@ -64,7 +66,7 @@ class LocalMediaAssets(
                 LyricSidecar.ROMANIZATION.fileName(songId),
             )
         }
-        val files = LocalMediaAssetStorage.readLyrics(songId, requestedFiles)
+        val files = LocalMediaAssetStorage.readLyrics(songId, requestedFiles, canRead)
             .associateBy(LocalTextMediaAsset::fileName)
         if (files.isEmpty()) return null
 

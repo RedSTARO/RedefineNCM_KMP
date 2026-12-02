@@ -7,14 +7,26 @@ import com.leejlredstar.redefinencm.kmp.player.PlatformPlayer
 import com.leejlredstar.redefinencm.kmp.player.WebPlatformPlayer
 import com.leejlredstar.redefinencm.kmp.recognition.MicrophoneRecorder
 import com.leejlredstar.redefinencm.kmp.recognition.WasmMicrophoneRecorder
+import com.leejlredstar.redefinencm.kmp.transition.AnalysisLocalAudio
 import com.leejlredstar.redefinencm.kmp.transition.BeatModelLoader
 import com.leejlredstar.redefinencm.kmp.transition.TrackEndsDecoder
 import com.leejlredstar.redefinencm.kmp.transition.WebBeatModelLoader
 import com.leejlredstar.redefinencm.kmp.transition.WebTrackEndsDecoder
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
+import com.leejlredstar.redefinencm.kmp.util.WebDownloadStorage
 import io.ktor.client.HttpClient
+import io.ktor.client.engine.config
 import io.ktor.client.engine.js.Js
 import org.koin.dsl.module
+
+// Ktor's followRedirects flag cannot control redirects which Fetch handles internally.
+private val gatewayFetchEngine = Js.config {
+    configureRequest {
+        redirect = "error".toJsString()
+        credentials = "omit".toJsString()
+        referrerPolicy = "no-referrer".toJsString()
+    }
+}
 
 actual fun platformModule() = module {
     // The Fetch API forbids a user-defined Cookie header. NCM API accepts the same cookie value
@@ -22,11 +34,12 @@ actual fun platformModule() = module {
     single<HttpClient> {
         createNcmHttpClient(
             settings = get(),
-            engineFactory = Js,
+            engineFactory = gatewayFetchEngine,
             cookieTransport = HttpClientFactory.CookieTransport.QUERY_PARAMETER,
+            credentialSlot = get(),
         )
     }
-    single { ExternalHttpClientFactory.create(Js) }
+    single { ExternalHttpClientFactory.create(Js, gatewayFetchEngine) }
 
     // PlatformSettings backed by localStorage
     single { PlatformSettings() }
@@ -41,7 +54,8 @@ actual fun platformModule() = module {
     single<MicrophoneRecorder> { WasmMicrophoneRecorder() }
 
     // Smart song transitions: the beat model through ONNX Runtime Web on WebNN or WebGPU, and the
-    // track ends decoded by the browser. There is no local download store to analyse from.
+    // track ends decoded by the browser, preferring audio from OPFS.
+    single { AnalysisLocalAudio(WebDownloadStorage::localAudioUri) }
     single<BeatModelLoader> { WebBeatModelLoader() }
     single<TrackEndsDecoder> { WebTrackEndsDecoder() }
 }

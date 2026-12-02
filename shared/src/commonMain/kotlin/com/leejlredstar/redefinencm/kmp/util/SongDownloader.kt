@@ -28,6 +28,9 @@ internal fun extensionFromUrl(url: String): String =
         .take(12)
         .ifBlank { "mp3" }
 
+internal fun managedAudioExtensionFromUrl(url: String): String =
+    extensionFromUrl(url.substringBefore('#')).takeIf { it in managedAudioExtensions } ?: "mp3"
+
 /**
  * 平台文件写入器。不要在 actual 中调用 Android 系统 DownloadManager。
  *

@@ -115,35 +115,46 @@ fun measureSeekErrorMs(
     claimedStartMs: Double,
     sampleRate: Int,
     searchMs: Double = 120.0,
+    checkCancelled: () -> Unit = {},
 ): Double? {
-    if (probe.isEmpty()) return null
+    if (probe.isEmpty() || probe.size > head.size || sampleRate <= 0 ||
+        !claimedStartMs.isFinite() || !searchMs.isFinite() || searchMs < 0
+    ) return null
     var energy = 0.0
-    for (s in probe) energy += s * s
-    if (sqrt(energy / probe.size) < 1e-3) return null
-    val claimed = (claimedStartMs * sampleRate / 1_000.0).roundToLong().toInt()
-    val search = (searchMs * sampleRate / 1_000.0).toInt()
-    var bestShift = 0
-    var bestError = Double.MAX_VALUE
-    var secondBest = Double.MAX_VALUE
-    for (shift in -search..search) {
-        val at = claimed + shift
-        if (at < 0 || at + probe.size > head.size) continue
-        var error = 0.0
-        var i = 0
-        while (i < probe.size) {
-            error += abs(head[at + i] - probe[i])
-            i += 2
-        }
-        if (error < bestError) {
-            if (abs(shift - bestShift) > 2) secondBest = bestError
-            bestError = error
-            bestShift = shift
-        } else if (abs(shift - bestShift) > 2 && error < secondBest) {
-            secondBest = error
-        }
+    for (i in probe.indices) {
+        if (i % 1024 == 0) checkCancelled()
+        val sample = probe[i].toDouble()
+        if (!sample.isFinite()) return null
+        energy += sample * sample
     }
-    if (bestError == Double.MAX_VALUE) return null
-    // A true match is far better than any other alignment; a flat or periodic probe is not.
-    if (bestError * 4 >= secondBest) return null
-    return -bestShift * 1_000.0 / sampleRate
+    if (sqrt(energy / probe.size) < 1e-3) return null
+    val claimed = (claimedStartMs * sampleRate / 1_000.0).roundToLong()
+    val search = (searchMs * sampleRate / 1_000.0).toInt()
+    if (claimed !in -search.toLong()..(head.size.toLong() + search)) return null
+    val first = maxOf(0L, claimed - search).toInt()
+    val last = minOf((head.size - probe.size).toLong(), claimed + search).toInt()
+    if (first > last) return null
+    val errors = DoubleArray(last - first + 1) { Double.POSITIVE_INFINITY }
+    var best = -1
+    for (offset in errors.indices) {
+        checkCancelled()
+        val at = first + offset
+        var error = 0.0
+        for (i in probe.indices step 2) {
+            if (i % 2048 == 0) checkCancelled()
+            error += abs(head[at + i].toDouble() - probe[i])
+        }
+        if (!error.isFinite()) continue
+        errors[offset] = error
+        if (best < 0 || error < errors[best]) best = offset
+    }
+    if (best < 0) return null
+    // Compare against every candidate separated from the *final* best, not a moving exclusion zone.
+    var secondBest = Double.POSITIVE_INFINITY
+    for (i in errors.indices) {
+        if (i % 1024 == 0) checkCancelled()
+        if (abs(i - best) > 2) secondBest = minOf(secondBest, errors[i])
+    }
+    if (errors[best] * 4 >= secondBest) return null
+    return (claimed - (first + best)) * 1_000.0 / sampleRate
 }

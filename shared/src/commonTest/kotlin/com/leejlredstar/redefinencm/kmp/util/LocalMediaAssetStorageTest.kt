@@ -25,19 +25,19 @@ class LocalMediaAssetStorageTest {
         assertTrue(
             isLocalMediaAssetTransactionFileName(
                 songId,
-                ".1234.lyric.ttml.token.asset-pending",
+                ".1234.lyric.ttml.12345678-1234-5678-9123-123456789abc.asset-pending",
             ),
         )
         assertTrue(
             isLocalMediaAssetTransactionFileName(
                 songId,
-                ".1234.cover.webp.token.asset-backup",
+                ".1234.cover.webp.12345678-1234-5678-9123-123456789abc.asset-backup",
             ),
         )
         assertFalse(
             isLocalMediaAssetTransactionFileName(
                 songId,
-                ".4321.cover.webp.token.asset-backup",
+                ".4321.cover.webp.12345678-1234-5678-9123-123456789abc.asset-backup",
             ),
         )
     }

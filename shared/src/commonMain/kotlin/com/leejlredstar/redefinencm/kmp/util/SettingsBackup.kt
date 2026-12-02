@@ -3,7 +3,11 @@ package com.leejlredstar.redefinencm.kmp.util
 import com.leejlredstar.redefinencm.kmp.data.MetadataCache
 import com.leejlredstar.redefinencm.kmp.data.local.LocalLibraryDocument
 import com.leejlredstar.redefinencm.kmp.data.local.LocalLibraryStore
+import com.leejlredstar.redefinencm.kmp.data.auth.CredentialStore
+import com.leejlredstar.redefinencm.kmp.data.auth.SettingsCredentialSlot
 import com.leejlredstar.redefinencm.kmp.data.auth.normalizeServerAddress
+import com.leejlredstar.redefinencm.kmp.data.provider.MusicProviderId
+import com.leejlredstar.redefinencm.kmp.di.DEFAULT_NCM_SERVER
 import com.leejlredstar.redefinencm.kmp.data.local.LocalPlaylist
 import com.leejlredstar.redefinencm.kmp.data.provider.LibraryAggregationMode
 import com.leejlredstar.redefinencm.kmp.i18n.LanguageSetting
@@ -17,14 +21,15 @@ import com.leejlredstar.redefinencm.kmp.transition.SongTransitionMode
 import com.leejlredstar.redefinencm.kmp.transition.normalizeCrossfadeSeconds
 import com.leejlredstar.redefinencm.kmp.ui.theme.ThemeMode
 import com.leejlredstar.redefinencm.kmp.ui.theme.dynamicColorSupported
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
-import io.ktor.http.Url
-import io.ktor.http.URLBuilder
 
 /** Serializable snapshot of user-configurable settings used for export / import. */
 @Serializable
@@ -208,14 +213,11 @@ internal fun encodeSettingsBackup(
 
 /** A shared file must not carry credentials embedded in a backend URL. Invalid legacy base
  * addresses (including query tokens) are omitted, so the export remains importable. */
-private fun serverAddressForBackup(address: String): String {
-    if (address.isBlank()) return ""
-    return runCatching {
-        val url = Url(normalizeServerAddress(address))
-        if (url.user == null && url.password == null) address
-        else URLBuilder(url).apply { user = null; password = null }.buildString()
-    }.getOrDefault("")
-}
+private fun serverAddressForBackup(address: String): String = runCatching {
+    val normalized = normalizeServerAddress(address, stripLegacyUserInfo = true)
+    // Preserve existing files' valid spelling, but never copy URL credentials.
+    if ('@' in address.substringAfter("://").substringBefore('/')) normalized else address
+}.getOrDefault("")
 
 /**
  * The local playlists a backup carries: null when it carries none, a failure when its library
@@ -233,14 +235,58 @@ fun decodeBackupLocalLibrary(json: String): Result<List<LocalPlaylist>?> = runCa
     }
 }
 
-/** Parses [json] and writes values into [settings]. Returns false on any parse error. */
-fun applySettingsBackup(json: String, settings: PlatformSettings): Boolean =
-    applySettingsBackup(
-        json = json,
-        setString = settings::setString,
-        setBoolean = settings::setBoolean,
-        setLong = settings::setLong,
-    )
+/** Validate all preferences first, then apply them. Address and switch writes share the slot lock
+ * with login and renewal. Native NetEase still stores the Web setting without touching its cookie. */
+internal suspend fun applySettingsBackup(
+    json: String,
+    settings: PlatformSettings,
+    credentials: CredentialStore,
+    onPreferencesApplied: () -> Unit = {},
+): Boolean {
+    val operations = withContext(Dispatchers.Default) {
+        val plan = mutableListOf<BackupWrite>()
+        if (!applySettingsBackup(
+                json,
+                setString = { key, value -> plan += BackupWrite(key, value) },
+                setBoolean = { key, value -> plan += BackupWrite(key, value) },
+                setLong = { key, value -> plan += BackupWrite(key, value) },
+            )) null else plan
+    } ?: return false
+    val addressKeys = setOf(SettingKeys.SERVER, SettingKeys.QQ_SERVER, SettingKeys.QQ_ENABLED)
+    try {
+        for ((key, value) in operations.filterNot { it.key in addressKeys }) {
+            when (value) {
+                is String -> settings.setString(key, value)
+                is Boolean -> settings.setBoolean(key, value)
+                is Long -> settings.setLong(key, value)
+            }
+        }
+    } finally {
+        onPreferencesApplied()
+    }
+    for ((key, value) in operations.filter { it.key in addressKeys }) {
+        when (key) {
+            SettingKeys.QQ_SERVER -> (credentials.require(MusicProviderId.QQ) as SettingsCredentialSlot)
+                .saveServer(key, SettingKeys.QQ_SERVER_DEFAULT, value as String).getOrThrow()
+            SettingKeys.QQ_ENABLED -> (credentials.require(MusicProviderId.QQ) as SettingsCredentialSlot)
+                .setEnabled(key, false, value as Boolean).getOrThrow()
+            SettingKeys.SERVER -> if (getPlatform().canSendCookieHeader) {
+                settings.setString(key, value as String)
+            } else {
+                (credentials.require(MusicProviderId.NETEASE) as SettingsCredentialSlot)
+                    .saveServer(key, DEFAULT_NCM_SERVER, value as String).getOrThrow()
+            }
+            else -> when (value) {
+                is String -> settings.setString(key, value)
+                is Boolean -> settings.setBoolean(key, value)
+                is Long -> settings.setLong(key, value)
+            }
+        }
+    }
+    return true
+}
+
+private data class BackupWrite(val key: String, val value: Any)
 
 internal fun applySettingsBackup(
     json: String,
@@ -248,7 +294,8 @@ internal fun applySettingsBackup(
     setBoolean: (key: String, value: Boolean) -> Unit,
     setLong: (key: String, value: Long) -> Unit = { _, _ -> },
 ): Boolean = try {
-    val data = backupJson.decodeFromString<SettingsBackupData>(json)
+    val document = backupJson.parseToJsonElement(json).jsonObject
+    val data = backupJson.decodeFromJsonElement(SettingsBackupData.serializer(), JsonObject(document - "localLibrary"))
     if (data.metadataCacheLimitMiB != null && data.metadataCacheLimitMiB !in MetadataCache.LimitChoicesMib) return false
     // Validate before writing anything, while retaining the older file's valid address spelling.
     val server = data.server.takeIf(String::isNotEmpty)?.trim()?.also { normalizeServerAddress(it) }
@@ -262,9 +309,7 @@ internal fun applySettingsBackup(
     val songTransitionMode = data.songTransitionMode?.let { stored ->
         SongTransitionMode.fromWireValueOrNull(stored) ?: return false
     }
-    server?.let { setString(SettingKeys.SERVER, it) }
-    data.qqEnabled?.let { setBoolean(SettingKeys.QQ_ENABLED, it) }
-    qqServer?.let { setString(SettingKeys.QQ_SERVER, it) }
+    lyricSourceMode?.let { setString(SettingKeys.LYRIC_SOURCE_MODE, it.wireValue) }
     data.libraryAggregationMode?.let { setString(SettingKeys.LIBRARY_AGGREGATION_MODE, it) }
     data.localAccountName?.let { setString(SettingKeys.LOCAL_ACCOUNT_NAME, it.trim()) }
     data.localAccountEnabled?.let { setBoolean(SettingKeys.LOCAL_ACCOUNT_ENABLED, it) }
@@ -287,7 +332,6 @@ internal fun applySettingsBackup(
     data.desktopCloseToTray?.let { setBoolean(SettingKeys.DESKTOP_CLOSE_TO_TRAY, it) }
     data.showTranslatedLyric?.let { setBoolean(SettingKeys.SHOW_TRANSLATED_LYRIC, it) }
     data.showRomanLyric?.let { setBoolean(SettingKeys.SHOW_ROMAN_LYRIC, it) }
-    lyricSourceMode?.let { setString(SettingKeys.LYRIC_SOURCE_MODE, it.wireValue) }
     data.useDynamicCover?.let { setBoolean(SettingKeys.USE_DYNAMIC_COVER, it) }
     data.themeMode?.let { setString(SettingKeys.THEME_MODE, ThemeMode.fromWireValue(it).wireValue) }
     data.dynamicColor?.let { setBoolean(SettingKeys.DYNAMIC_COLOR, it) }
@@ -296,6 +340,9 @@ internal fun applySettingsBackup(
         setLong(SettingKeys.SONG_TRANSITION_CROSSFADE_SECONDS, normalizeCrossfadeSeconds(it))
     }
     data.appLanguage?.let { setString(SettingKeys.APP_LANGUAGE, LanguageSetting.fromWireValue(it).wireValue) }
+    server?.let { setString(SettingKeys.SERVER, it) }
+    qqServer?.let { setString(SettingKeys.QQ_SERVER, it) }
+    data.qqEnabled?.let { setBoolean(SettingKeys.QQ_ENABLED, it) }
     true
 } catch (_: Exception) {
     false

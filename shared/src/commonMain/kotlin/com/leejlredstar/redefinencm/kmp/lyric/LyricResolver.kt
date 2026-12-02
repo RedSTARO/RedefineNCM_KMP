@@ -1,4 +1,4 @@
-﻿package com.leejlredstar.redefinencm.kmp.lyric
+package com.leejlredstar.redefinencm.kmp.lyric
 
 import com.leejlredstar.redefinencm.kmp.data.CachedExternalTtml
 import com.leejlredstar.redefinencm.kmp.data.LyricCacheStatus
@@ -88,6 +88,7 @@ interface LyricSourceProvider {
 class LyricResolver(
     private val providers: List<LyricSourceProvider>,
     private val localLyricLoader: (suspend (LyricQuery, LyricSource) -> LyricDocument?)? = null,
+    private val allows: (LyricSource) -> Boolean = { true },
 ) {
     private val memoryCache =
         MutableStateFlow<Map<LyricMemoryCacheKey, LyricResolution>>(emptyMap())
@@ -97,12 +98,14 @@ class LyricResolver(
         amlldbApi: AmlldbApi,
         localMediaAssets: LocalMediaAssets,
         providers: MusicProviderRegistry,
+        policy: LyricSourceModeGate,
     ) : this(
         listOf(
-            TtmlLyricProvider(repository, amlldbApi),
+            TtmlLyricProvider(repository, amlldbApi) { policy.allows(LyricSource.AMLL_TTML) },
             BackendLyricProvider(repository::getLyric, foreignLyric = providers::lyric),
         ),
-        localMediaAssets::loadLyrics,
+        { query, source -> localMediaAssets.loadLyrics(query, source) { policy.allows(source) } },
+        policy::allows,
     )
 
     fun resolve(
@@ -117,7 +120,7 @@ class LyricResolver(
             mode = mode,
             preferLocal = preferLocal,
         )
-        val retainedResolution = memoryCache.value[cacheKey]
+        val retainedResolution = memoryCache.value[cacheKey]?.takeIf { allows(it.documentOrNull()?.source ?: return@takeIf false) }
         retainedResolution?.let { emit(it) }
         val failures = mutableListOf<String>()
         var untimedCandidate: LyricDocument? = null
@@ -127,6 +130,7 @@ class LyricResolver(
             (retainedResolution as? LyricResolution.Found)?.document
 
         for (source in mode.sourceOrder) {
+            if (!allows(source)) continue
             if (preferLocal) {
                 val localDocument = try {
                     localLyricLoader?.invoke(query, source)
@@ -135,10 +139,10 @@ class LyricResolver(
                 } catch (_: Exception) {
                     null
                 }
-                if (localDocument != null) {
+                if (localDocument?.source == source && allows(source)) {
                     if (localDocument.capabilityLevel == LyricCapabilityLevel.UNSYNCED) {
-                        if (untimedCandidate == null) untimedCandidate = localDocument
-                    } else if (localDocument.outranks(emittedDocument)) {
+                        if (localDocument.outranks(untimedCandidate, mode.sourceOrder)) untimedCandidate = localDocument
+                    } else if (localDocument.outranks(emittedDocument, mode.sourceOrder)) {
                         // Cache-then-network: show the on-disk lyric immediately, then keep going
                         // so the upstream copy can still upgrade it. Returning here would make the
                         // local sidecar authoritative and skip the refresh.
@@ -149,6 +153,7 @@ class LyricResolver(
                     }
                 }
             }
+            if (!allows(source)) continue
             val provider = providers.firstOrNull { it.source == source }
             if (provider == null) {
                 failures += "$source provider is unavailable"
@@ -158,13 +163,15 @@ class LyricResolver(
             var found = false
             try {
                 provider.load(query).collect { result ->
+                    if (!allows(source)) return@collect
                     when (result) {
                         is LyricProviderResult.Found -> {
+                            if (result.document.source != source) return@collect
                             if (result.document.capabilityLevel == LyricCapabilityLevel.UNSYNCED) {
-                                if (untimedCandidate == null) untimedCandidate = result.document
+                                if (result.document.source == source && result.document.outranks(untimedCandidate, mode.sourceOrder)) untimedCandidate = result.document
                             } else {
                                 found = true
-                                if (result.document.outranks(emittedDocument)) {
+                                if (result.document.outranks(emittedDocument, mode.sourceOrder)) {
                                     emittedDocument = result.document
                                     val resolution = LyricResolution.Found(result.document)
                                     remember(cacheKey, resolution)
@@ -173,7 +180,7 @@ class LyricResolver(
                             }
                         }
                         is LyricProviderResult.Untimed -> {
-                            if (untimedCandidate == null) untimedCandidate = result.document
+                            if (result.document.source == source && result.document.outranks(untimedCandidate, mode.sourceOrder)) untimedCandidate = result.document
                         }
                         LyricProviderResult.NoMatch -> Unit
                         is LyricProviderResult.Malformed -> failures += result.reason
@@ -192,7 +199,7 @@ class LyricResolver(
         // not fire and wipe it: every provider missing is not an error once the disk copy is up.
         if (emittedDocument != null) return@flow
 
-        val fallbackDocument = untimedCandidate
+        val fallbackDocument = untimedCandidate?.takeIf { allows(it.source) }
         if (fallbackDocument != null && retainedResolution !is LyricResolution.Found) {
             val resolution = LyricResolution.Untimed(fallbackDocument)
             remember(cacheKey, resolution)
@@ -223,14 +230,17 @@ class LyricResolver(
             mode = mode,
             preferLocal = preferLocal,
         )
-    ]
+    ]?.takeIf { it.documentOrNull()?.source?.let(allows) == true }
 
     private fun remember(
         key: LyricMemoryCacheKey,
         resolution: LyricResolution,
     ) {
-        if (resolution !is LyricResolution.Found && resolution !is LyricResolution.Untimed) return
+        if (resolution.documentOrNull()?.source?.let(allows) != true) return
         memoryCache.update { current ->
+            val candidate = resolution.documentOrNull() ?: return@update current
+            val old = current[key]?.documentOrNull()
+            if (old != candidate && !candidate.outranks(old, key.mode.sourceOrder)) return@update current
             val next = LinkedHashMap<LyricMemoryCacheKey, LyricResolution>(
                 minOf(current.size + 1, MEMORY_CACHE_MAX_ENTRIES),
             )
@@ -287,8 +297,15 @@ class LyricResolver(
  * ranking. Only a strict improvement is allowed to replace what the user is already reading:
  * re-emitting an equal-ranked document would restart the lyric surface for no visible gain.
  */
-private fun LyricDocument.outranks(current: LyricDocument?): Boolean =
-    current == null || capabilityLevel.ordinal > current.capabilityLevel.ordinal
+private fun LyricResolution.documentOrNull(): LyricDocument? = when (this) {
+    is LyricResolution.Found -> document
+    is LyricResolution.Untimed -> document
+    else -> null
+}
+
+private fun LyricDocument.outranks(current: LyricDocument?, order: List<LyricSource>): Boolean =
+    current == null || capabilityLevel.ordinal > current.capabilityLevel.ordinal ||
+        (capabilityLevel == current.capabilityLevel && order.indexOf(source) < order.indexOf(current.source))
 
 private data class LyricMemoryCacheKey(
     /** The provider-qualified id, so two providers' tracks never share an entry. */
@@ -397,6 +414,7 @@ internal fun providerLyricEndpoint(provider: MusicProviderId): String = "provide
 internal class TtmlLyricProvider(
     private val repository: Repository,
     private val amlldbApi: AmlldbApi,
+    private val canAccess: () -> Boolean = { true },
 ) : LyricSourceProvider {
     override val source = LyricSource.AMLL_TTML
 
@@ -407,7 +425,9 @@ internal class TtmlLyricProvider(
             emit(LyricProviderResult.NoMatch)
             return@flow
         }
+        if (!canAccess()) return@flow
         val cached = repository.cachedExternalTtml(query.songId)
+        if (!canAccess()) return@flow
         if (cached != null) {
             val cachedDocument = cached.toDocumentOrNull()
             if (cachedDocument != null) {
@@ -415,7 +435,7 @@ internal class TtmlLyricProvider(
                 if (cached.isFresh()) return@flow
             } else {
                 try {
-                    repository.clearExternalTtml(query.songId)
+                    repository.clearExternalTtml(query.songId, canAccess)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -425,8 +445,9 @@ internal class TtmlLyricProvider(
         }
 
         val lookup = withTimeoutOrNull(TTML_LOOKUP_TIMEOUT_MILLIS) {
-            amlldbApi.findByNcmId(query.songId)
+            amlldbApi.findByNcmId(query.songId, canAccess)
         } ?: AmlldbTtmlResult.Unavailable(strings.amllDbLookupTimedOut)
+        if (!canAccess()) return@flow
         when (val result = lookup) {
             is AmlldbTtmlResult.Found -> {
                 val lines = runCatching { TtmlLyricParser.parse(result.ttml) }.getOrNull()
@@ -442,6 +463,7 @@ internal class TtmlLyricProvider(
                                 endpoint = result.endpoint,
                                 fetchedAtEpochMillis = Clock.System.now().toEpochMilliseconds(),
                             ),
+                            canAccess,
                         )
                     } catch (cancelled: CancellationException) {
                         throw cancelled

@@ -21,7 +21,7 @@ internal const val IOS_BACKGROUND_DOWNLOAD_SESSION_ID =
     "com.leejlredstar.redefinencm.kmp.background-downloads"
 
 private data class PendingIosDownload(
-    val fileName: String,
+    val owner: IosDownloadOwner,
     val onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
     val onReadyToPublish: () -> Boolean,
     val continuation: CancellableContinuation<DownloadedSongFile>,
@@ -35,9 +35,9 @@ private sealed interface IosDownloadOutcome {
 /**
  * One stable background NSURLSession for all iOS song downloads.
  *
- * `taskDescription` contains the validated destination file name. That alone is enough to finish
- * moving a system-owned temporary file after iOS relaunches the app and reconnects the
- * background session, even though the original coroutine no longer exists in that process.
+ * `taskDescription` identifies a unique attempt. Relaunched callbacks may publish only while
+ * that same attempt owns the per-song record in private Application Support. The legacy
+ * filename-only descriptions are intentionally not treated as ownership.
  *
  * A Kotlin `object` cannot inherit from an Obj-C class (Kotlin/Native aborts codegen with
  * "Allocation of Obj-C class ... should have been lowered"), so this stays a plain singleton and
@@ -47,7 +47,7 @@ internal object IosBackgroundDownloadCoordinator {
     private val stateLock = NSLock()
     private val pending = mutableMapOf<ULong, PendingIosDownload>()
     private val outcomes = mutableMapOf<ULong, IosDownloadOutcome>()
-    private val cancelledTasks = mutableSetOf<ULong>()
+    private val ownership = IosDownloadOwnership(::iosDownloadOwnershipDirectory)
     private var backgroundEventsCompletion: (() -> Unit)? = null
 
     private val sessionDelegate = IosBackgroundDownloadSessionDelegate()
@@ -70,6 +70,8 @@ internal object IosBackgroundDownloadCoordinator {
             delegateQueue = delegateQueue,
         )
     }
+
+    fun discard(songId: Long) = withStateLock { ownership.discard(songId) }
 
     fun ensureStarted() {
         session
@@ -100,19 +102,27 @@ internal object IosBackgroundDownloadCoordinator {
         require(isValidIosDownloadFileName(fileName)) { strings.downloadFileNameInvalid }
         return suspendCancellableCoroutine { continuation ->
             val task = session.downloadTaskWithURL(url)
-            task.taskDescription = fileName
+            val owner = IosDownloadOwner.create(fileName)
+            task.taskDescription = owner.description
             val taskIdentifier = task.taskIdentifier
-            withStateLock {
-                check(pending.put(
-                    taskIdentifier,
-                    PendingIosDownload(fileName, onProgress, onReadyToPublish, continuation),
-                ) == null) { "Duplicate iOS background download task identifier" }
+            try {
+                withStateLock {
+                    ownership.claim(owner)
+                    check(pending.put(
+                        taskIdentifier,
+                        PendingIosDownload(owner, onProgress, onReadyToPublish, continuation),
+                    ) == null) { "Duplicate iOS background download task identifier" }
+                }
+            } catch (failure: Exception) {
+                task.cancel()
+                continuation.resumeWith(Result.failure(failure))
+                return@suspendCancellableCoroutine
             }
             continuation.invokeOnCancellation {
                 withStateLock {
-                    val hadPending = pending.remove(taskIdentifier) != null
-                    val hadOutcome = outcomes.remove(taskIdentifier) != null
-                    if (hadPending || hadOutcome) cancelledTasks += taskIdentifier
+                    pending.remove(taskIdentifier)
+                    outcomes.remove(taskIdentifier)
+                    runCatching { ownership.retire(owner) }
                 }
                 task.cancel()
                 // NSURLSession cancellation is asynchronous: its late callback may arrive
@@ -141,9 +151,12 @@ internal object IosBackgroundDownloadCoordinator {
     ) {
         val taskIdentifier = downloadTask.taskIdentifier
         withStateLock {
-            if (taskIdentifier in cancelledTasks) return@withStateLock
             val request = pending[taskIdentifier]
-            outcomes[taskIdentifier] = persistDownloadedTemporaryFile(downloadTask, didFinishDownloadingToURL, request)
+            val owner = IosDownloadOwner.parse(downloadTask.taskDescription) ?: return@withStateLock
+            if (request != null && request.owner != owner) return@withStateLock
+            if (!ownership.owns(owner)) return@withStateLock
+            val outcome = persistDownloadedTemporaryFile(downloadTask, didFinishDownloadingToURL, owner, request)
+            if (request != null) outcomes[taskIdentifier] = outcome
         }
     }
 
@@ -152,14 +165,13 @@ internal object IosBackgroundDownloadCoordinator {
         didCompleteWithError: NSError?,
     ) {
         val taskIdentifier = task.taskIdentifier
-        val (download, outcome, cancelled) = withStateLock {
-            Triple(
-                pending.remove(taskIdentifier),
-                outcomes.remove(taskIdentifier),
-                cancelledTasks.remove(taskIdentifier),
-            )
+        val (download, outcome) = withStateLock {
+            val request = pending.remove(taskIdentifier)
+            val result = outcomes.remove(taskIdentifier)
+            val owner = request?.owner ?: IosDownloadOwner.parse(task.taskDescription)
+            if (owner != null) runCatching { ownership.retire(owner) }
+            request to result
         }
-        if (cancelled) return
         download ?: return
 
         val finalOutcome = when {
@@ -196,6 +208,7 @@ internal object IosBackgroundDownloadCoordinator {
     private fun persistDownloadedTemporaryFile(
         task: NSURLSessionDownloadTask,
         temporaryUrl: NSURL,
+        owner: IosDownloadOwner,
         request: PendingIosDownload?,
     ): IosDownloadOutcome {
         val statusCode = (task.response as? NSHTTPURLResponse)?.statusCode
@@ -204,16 +217,12 @@ internal object IosBackgroundDownloadCoordinator {
                 IllegalStateException(strings.httpStatus(statusCode)),
             )
         }
-        val fileName = request?.fileName ?: task.taskDescription
-        if (fileName == null || !isValidIosDownloadFileName(fileName)) {
-            return IosDownloadOutcome.Failure(IllegalStateException(strings.backgroundDownloadNoFileName))
-        }
 
         return runCatching {
             publishIosDownload(
                 temporaryUrl = temporaryUrl,
                 directory = ensureIosDownloadDirectory(),
-                fileName = fileName,
+                fileName = owner.fileName,
                 taskIdentifier = task.taskIdentifier,
                 onProgress = { bytes -> request?.onProgress?.invoke(bytes, bytes) },
                 onReadyToPublish = {

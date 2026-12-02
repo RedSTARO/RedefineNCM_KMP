@@ -4,6 +4,9 @@ package com.leejlredstar.redefinencm.kmp.util
 
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import platform.Foundation.NSFileManager
+import platform.Foundation.NSFileType
+import platform.Foundation.NSFileTypeDirectory
+import platform.posix.unlink
 import platform.Foundation.NSDocumentDirectory
 import platform.Foundation.NSSearchPathForDirectoriesInDomains
 import platform.Foundation.NSURL
@@ -18,6 +21,7 @@ internal fun scanIosDownloadedSongs(directory: () -> String): DownloadScanResult
     val dir = directory()
     val manager = NSFileManager.defaultManager
     if (!manager.fileExistsAtPath(dir)) return@runCatching emptyList()
+    check(isIosDownloadDirectory(dir)) { strings.iosDownloadFolderUnreadable(dir) }
     val entries = manager.contentsOfDirectoryAtPath(dir, error = null)
         ?: error(strings.iosDownloadFolderUnreadable(dir))
     entries
@@ -33,18 +37,35 @@ internal fun scanIosDownloadedSongs(directory: () -> String): DownloadScanResult
     onFailure = { error -> DownloadScanResult.Failure(strings.iosDownloadFolderScanFailed, error) },
 )
 
-actual suspend fun deleteDownloadedSongFile(songId: Long): Boolean {
-    val dir = iosDownloadDirectoryPath()
+actual suspend fun deleteDownloadedSongFile(songId: Long): Boolean =
+    deleteIosDownloadedSong(iosDownloadDirectoryPath(), songId)
+
+internal fun deleteIosDownloadedSong(dir: String, songId: Long): Boolean {
+    if (!isIosDownloadDirectory(dir)) return false
     val manager = NSFileManager.defaultManager
     val entries = manager.contentsOfDirectoryAtPath(dir, error = null).orEmpty()
     var deleted = false
     entries.forEach { entry ->
         val fileName = entry as? String ?: return@forEach
-        if (!fileName.startsWith("$songId.")) return@forEach
-        deleted = manager.removeItemAtPath("$dir/$fileName", error = null) || deleted
+        if (managedAudioSongId(fileName) != songId) return@forEach
+        val path = "$dir/$fileName"
+        if (iosRegularDownloadFileSize(path) == null) return@forEach
+        // unlink cannot turn a raced directory substitution into a recursive deletion.
+        deleted = (unlink(path) == 0) || deleted
     }
     return deleted
 }
+
+/** A single-song lookup probes only the writer's fixed set of destination names. */
+internal fun findIosDownloadedSong(dir: String, songId: Long): DownloadedSongSnapshot? {
+    if (!isIosDownloadDirectory(dir)) return null
+    return managedAudioExtensions.firstNotNullOfOrNull { extension ->
+        "$songId.$extension".toDownloadedSongSnapshot(dir)
+    }
+}
+
+internal fun isIosDownloadDirectory(path: String): Boolean =
+    NSFileManager.defaultManager.attributesOfItemAtPath(path, error = null)?.get(NSFileType) == NSFileTypeDirectory
 
 internal fun iosDownloadDirectoryPath(): String {
     val documents = NSSearchPathForDirectoriesInDomains(
@@ -67,12 +88,12 @@ internal fun ensureIosDownloadDirectory(): String {
         )
         if (!created) error(strings.downloadFolderCreateFailed)
     }
+    check(isIosDownloadDirectory(dir)) { strings.downloadFolderCreateFailed }
     return dir
 }
 
 private fun String.toDownloadedSongSnapshot(dir: String): DownloadedSongSnapshot? {
-    if (!isValidIosDownloadFileName(this)) return null
-    val songId = substringBeforeLast('.', this).toLongOrNull() ?: return null
+    val songId = managedAudioSongId(this) ?: return null
     val path = "$dir/$this"
     val bytes = iosRegularDownloadFileSize(path)?.takeIf { it > 0L } ?: return null
     return DownloadedSongSnapshot(

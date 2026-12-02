@@ -242,4 +242,31 @@ class LocalLibraryStoreTest {
             assertTrue(decodeBackupLocalLibrary("""{"localLibrary":$section}""").isFailure, section)
         }
     }
+    @Test
+    fun ordinaryIdsSurviveFavoritesCollisionsAndRepeatedBackupImport() = runBlocking {
+        val store = store()
+        val localFavorites = LocalPlaylist("shared:id", "Local likes", LocalPlaylist.Kind.FAVORITES,
+            tracks = listOf(LocalTrack.from(neteaseSong, 1L)!!))
+        store.importPlaylists(listOf(localFavorites)).getOrThrow()
+        val ordinary = LocalPlaylist("shared:id", "Ordinary", tracks = listOf(LocalTrack.from(qqSong, 2L)!!))
+        val foreignFavorites = localFavorites.copy(id = "foreign:likes", tracks = ordinary.tracks + localFavorites.tracks)
+        val incoming = listOf(ordinary, foreignFavorites)
+        store.importPlaylists(incoming).getOrThrow()
+        val snapshot = store.snapshot()
+        assertEquals(ordinary, snapshot.playlist(ordinary.id))
+        assertEquals(listOf("ncm:347230", "qq:0039MnYb0qxYhV"), snapshot.favorites!!.tracks.map { it.key })
+        val encoded = encodeSettingsBackup({ _, d -> d }, { _, d -> d }, localLibrary = snapshot)
+        store.importPlaylists(decodeBackupLocalLibrary(encoded).getOrThrow()!!).getOrThrow()
+        store.importPlaylists(incoming).getOrThrow()
+        assertEquals(snapshot, store.snapshot())
+    }
+
+    @Test
+    fun aMislabeledTrackThatCannotRoundTripCannotReplaceAPlaylist() = runBlocking {
+        val store = store()
+        val playlist = store.createPlaylist("Keep", listOf(neteaseSong)).getOrThrow()
+        val unplayable = playlist.tracks.single().copy(rawId = "qq:123")
+        assertTrue(store.importPlaylists(listOf(playlist.copy(tracks = listOf(unplayable)))).isFailure)
+        assertEquals(playlist, store.snapshot().playlist(playlist.id))
+    }
 }

@@ -124,11 +124,18 @@ fun fitBeatGrid(
         .map { sectionStartMs + it * 1000.0 }
         .filter { it >= fromMs && it <= untilMs }
         .map { d -> ((d - anchor) / period).roundToLong() }
+        .distinct()
+        .sorted()
+    val gaps = downbeatIndices.zipWithNext { a, b -> b - a }
     var bestMeter = 4
     var bestPhase = 0
     var bestShare = 0.0
-    if (downbeatIndices.isNotEmpty()) {
+    if (gaps.size >= 2) {
         for (meter in intArrayOf(4, 3)) {
+            // Require consecutive observed bars; sparse evidence or every twelfth beat is
+            // compatible with multiple meters but cannot establish either one.
+            val consecutive = gaps.count { it == meter.toLong() }
+            if (consecutive < 2 || consecutive * 2 < gaps.size) continue
             val counts = IntArray(meter)
             downbeatIndices.forEach { counts[floorModLong(it, meter.toLong()).toInt()] += 1 }
             val phase = counts.indices.maxBy { counts[it] }

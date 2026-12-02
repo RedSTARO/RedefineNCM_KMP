@@ -8,6 +8,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import org.koin.mp.KoinPlatform
 import java.io.File
@@ -76,7 +79,7 @@ private fun queryMediaStore(
                 targetSongId = targetSongId,
                 canFilterRelativePath = true,
                 validateRows = validateMediaRows,
-            )
+            ).associateBy { it.id }
         )
     }
     queryMediaCollection(
@@ -85,8 +88,8 @@ private fun queryMediaStore(
         targetSongId = targetSongId,
         canFilterRelativePath = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
         validateRows = validateMediaRows,
-    ).forEach { (id, snapshot) ->
-        result.putIfAbsent(id, snapshot)
+    ).forEach { snapshot ->
+        result.putIfAbsent(snapshot.id, snapshot)
     }
     return result
 }
@@ -97,8 +100,8 @@ private fun queryMediaCollection(
     targetSongId: Long?,
     canFilterRelativePath: Boolean,
     validateRows: Boolean,
-): Map<Long, DownloadedSongSnapshot> {
-    val result = linkedMapOf<Long, DownloadedSongSnapshot>()
+): List<DownloadedSongSnapshot> {
+    val result = mutableListOf<DownloadedSongSnapshot>()
     val projection = buildList {
         add(MediaStore.MediaColumns._ID)
         add(MediaStore.MediaColumns.DISPLAY_NAME)
@@ -148,13 +151,16 @@ private fun queryMediaCollection(
             while (cursor.moveToNext()) {
                 val displayName = cursor.getString(nameIndex) ?: continue
                 val songId = songIdFromFileName(displayName, targetSongId) ?: continue
-                if (pathIndex >= 0) {
-                    val path = cursor.getString(pathIndex)
-                    if (path != null && !isRedefineDownloadPath(path)) continue
+                val path = if (pathIndex >= 0) cursor.getString(pathIndex) else null
+                if (canFilterRelativePath) {
+                    if (path != DOWNLOAD_RELATIVE_PATH) continue
+                } else {
+                    val legacy = path?.let(::File) ?: continue
+                    if (legacy.parentFile != legacyDownloadDirectory() || !isAndroidRegularFile(legacy)) continue
                 }
                 val mediaId = cursor.getLong(idIndex)
                 val uri = ContentUris.withAppendedId(collectionUri, mediaId).toString()
-                if (validateRows && !isReadableMediaUri(context, uri)) {
+                if (!isRegularMediaUri(context, uri, requireData = validateRows)) {
                     continue
                 }
                 val sizeBytes = if (sizeIndex >= 0) cursor.getLong(sizeIndex).takeIf { it > 0L } else null
@@ -163,7 +169,7 @@ private fun queryMediaCollection(
                 } else {
                     null
                 }
-                result[songId] = DownloadedSongSnapshot(
+                result += DownloadedSongSnapshot(
                     id = songId,
                     fileName = displayName,
                     uri = uri,
@@ -175,26 +181,27 @@ private fun queryMediaCollection(
     return result
 }
 
-private fun isReadableMediaUri(context: Context, uri: String): Boolean =
+private fun isRegularMediaUri(context: Context, uri: String, requireData: Boolean): Boolean =
     try {
         val descriptor = context.contentResolver.openFileDescriptor(Uri.parse(uri), "r")
             ?: error("Media provider returned no file descriptor for $uri")
-        descriptor.use { true }
+        descriptor.use {
+            val stat = Os.fstat(it.fileDescriptor)
+            OsConstants.S_ISREG(stat.st_mode) && (!requireData || stat.st_size > 0L)
+        }
     } catch (_: FileNotFoundException) {
         false
     }
 
 private fun scanLegacyDownloadDir(targetSongId: Long?): Map<Long, DownloadedSongSnapshot> {
-    val dir = Environment.getExternalStoragePublicDirectory(
-        Environment.DIRECTORY_DOWNLOADS + "/$DOWNLOAD_SUBDIR"
-    )
+    val dir = legacyDownloadDirectory()
     if (!dir.exists() || !dir.isDirectory) {
         return emptyMap()
     } else {
         val files = dir.listFiles() ?: error(strings.legacyDownloadFolderUnreadable(dir))
         return files.asSequence()
             // An empty file left by a crash or a full disk is not a downloaded song.
-            .filter { it.isFile && it.length() > 0L }
+            .filter { isAndroidRegularFile(it) && it.length() > 0L }
             .mapNotNull { file ->
                 val songId = songIdFromFileName(file.name, targetSongId) ?: return@mapNotNull null
                 songId to DownloadedSongSnapshot(
@@ -234,7 +241,7 @@ actual suspend fun deleteDownloadedSongFile(songId: Long): Boolean {
             MediaDeletionConsentRequests.add(MediaDeletionRequest(songId, sender))
         }
     }
-    return deleteLegacyDownloadedSong(songId) || deleted
+    return (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && deleteLegacyDownloadedSong(songId)) || deleted
 }
 
 /**
@@ -266,7 +273,6 @@ private fun deleteFromMediaCollection(
 ): Boolean = runCatching {
     var deleted = false
     queryMediaCollection(context, collectionUri, songId, canFilterRelativePath, validateRows = false)
-        .values
         .mapNotNull { it.uri }
         .forEach { uriString ->
             val uri = Uri.parse(uriString)
@@ -287,29 +293,30 @@ private fun deleteFromMediaCollection(
 }.getOrDefault(false)
 
 private fun deleteLegacyDownloadedSong(songId: Long): Boolean = runCatching {
-    val dir = Environment.getExternalStoragePublicDirectory(
-        Environment.DIRECTORY_DOWNLOADS + "/$DOWNLOAD_SUBDIR"
-    )
+    val dir = legacyDownloadDirectory()
     if (!dir.exists() || !dir.isDirectory) return@runCatching false
     var deleted = false
     dir.listFiles()
         ?.asSequence()
-        ?.filter(File::isFile)
-        ?.filter { file -> file.name.startsWith("$songId.") }
+        ?.filter(::isAndroidRegularFile)
+        ?.filter { file -> managedAudioSongId(file.name) == songId }
         ?.forEach { file -> deleted = file.delete() || deleted }
     deleted
 }.getOrDefault(false)
 
 private fun songIdFromFileName(fileName: String, targetSongId: Long?): Long? {
-    val songId = fileName.substringBeforeLast('.', fileName).toLongOrNull() ?: return null
+    val songId = managedAudioSongId(fileName) ?: return null
     return if (targetSongId == null || songId == targetSongId) songId else null
 }
 
-private fun isRedefineDownloadPath(path: String): Boolean {
-    val normalized = path.replace('\\', '/')
-    return normalized == DOWNLOAD_RELATIVE_PATH ||
-        normalized.endsWith("/$DOWNLOAD_RELATIVE_PATH") ||
-        normalized.contains("/${Environment.DIRECTORY_DOWNLOADS}/$DOWNLOAD_SUBDIR/")
+private fun legacyDownloadDirectory(): File = Environment.getExternalStoragePublicDirectory(
+    Environment.DIRECTORY_DOWNLOADS + "/$DOWNLOAD_SUBDIR",
+)
+
+internal fun isAndroidRegularFile(file: File): Boolean = try {
+    OsConstants.S_ISREG(Os.lstat(file.path).st_mode)
+} catch (failure: ErrnoException) {
+    if (failure.errno == OsConstants.ENOENT || failure.errno == OsConstants.ENOTDIR) false else throw failure
 }
 
 // Downloads already land in a folder the user can open.

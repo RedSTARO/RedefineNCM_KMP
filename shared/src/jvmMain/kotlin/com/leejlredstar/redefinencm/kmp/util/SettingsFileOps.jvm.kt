@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import com.leejlredstar.redefinencm.kmp.i18n.strings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -13,7 +14,6 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import javax.swing.JFileChooser
 import javax.swing.JOptionPane
-import javax.swing.SwingUtilities
 import javax.swing.filechooser.FileNameExtensionFilter
 
 @Composable
@@ -22,24 +22,21 @@ actual fun rememberImportFileLauncher(onFailed: () -> Unit, onImported: (String)
     val currentOnImported = rememberUpdatedState(onImported)
     val currentOnFailed = rememberUpdatedState(onFailed)
     return {
-        // JFileChooser must run on the EDT; invokeAndWait blocks the IO thread, not the EDT.
-        scope.launch(Dispatchers.IO) {
-            var selected: File? = null
-            SwingUtilities.invokeAndWait {
+        scope.launch {
+            try {
+                // Only the chooser runs on the EDT; document I/O runs on Dispatchers.IO.
                 val chooser = JFileChooser().apply {
                     fileFilter = FileNameExtensionFilter(strings.settingsFileFilter, "json")
                     dialogTitle = strings.chooseSettingsFile
                 }
-                if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
-                    selected = chooser.selectedFile
-                }
-            }
-            val file = selected ?: return@launch
-            // The chooser approves a typed name that does not exist; a failure here used to reach
-            // the window's crash handler, which closes the app.
-            val json = readSettingsFile(file)
-            withContext(Dispatchers.Main) {
-                json.fold(onSuccess = { currentOnImported.value(it) }, onFailure = { currentOnFailed.value() })
+                if (chooser.showOpenDialog(null) != JFileChooser.APPROVE_OPTION) return@launch
+                val file = chooser.selectedFile ?: return@launch
+                val json = withContext(Dispatchers.IO) { readSettingsFile(file).getOrThrow() }
+                currentOnImported.value(json)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                currentOnFailed.value()
             }
         }
     }
@@ -50,9 +47,8 @@ actual fun rememberExportFileLauncher(onFailed: () -> Unit): (String) -> Unit {
     val scope = rememberCoroutineScope()
     val currentOnFailed = rememberUpdatedState(onFailed)
     return { json ->
-        scope.launch(Dispatchers.IO) {
-            var target: File? = null
-            SwingUtilities.invokeAndWait {
+        scope.launch {
+            try {
                 val chooser = object : JFileChooser() {
                     // A save dialog that replaced a file without asking would lose it silently.
                     override fun approveSelection() {
@@ -71,13 +67,13 @@ actual fun rememberExportFileLauncher(onFailed: () -> Unit): (String) -> Unit {
                     dialogTitle = strings.saveSettingsFile
                     selectedFile = File("RedefineNCM_KMP_settings.json")
                 }
-                if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
-                    target = withJsonExtension(chooser.selectedFile)
-                }
-            }
-            val file = target ?: return@launch
-            writeSettingsFileAtomically(file, json).onFailure {
-                withContext(Dispatchers.Main) { currentOnFailed.value() }
+                if (chooser.showSaveDialog(null) != JFileChooser.APPROVE_OPTION) return@launch
+                val file = withJsonExtension(chooser.selectedFile ?: return@launch)
+                withContext(Dispatchers.IO) { writeSettingsFileAtomically(file, json).getOrThrow() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                currentOnFailed.value()
             }
         }
     }
@@ -88,7 +84,8 @@ private fun withJsonExtension(file: File): File =
 
 internal fun readSettingsFile(file: File): Result<String> = runCatching {
     require(file.isFile) { "Not a file: $file" }
-    file.readText()
+    require(file.length() <= MAX_SETTINGS_BACKUP_BYTES) { "Settings backup exceeds byte limit" }
+    file.inputStream().use { it.readSettingsJson() }
 }
 
 /**
@@ -99,9 +96,10 @@ internal fun writeSettingsFileAtomically(target: File, text: String): Result<Uni
     val directory = target.absoluteFile.parentFile
     var temporary: File? = null
     return runCatching {
+        val bytes = text.encodeSettingsJson()
         val written = File.createTempFile(".${target.name}", ".tmp", directory).also { temporary = it }
         written.outputStream().use { output ->
-            output.write(text.toByteArray())
+            output.write(bytes)
             output.fd.sync()
         }
         try {

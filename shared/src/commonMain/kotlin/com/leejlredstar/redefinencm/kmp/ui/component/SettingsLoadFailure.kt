@@ -25,7 +25,21 @@ import com.leejlredstar.redefinencm.kmp.ui.theme.SystemBarIcons
  * the next launch. Retrying reads the settings again.
  */
 @Composable
-fun SettingsLoadFailure(onRetry: () -> Unit) {
+fun SettingsLoadFailure(onRetry: () -> Unit) = StartupLoadFailure(
+    title = strings.settingsLoadFailed,
+    message = strings.settingsLoadFailedAtStartup,
+    onRetry = onRetry,
+)
+
+@Composable
+fun PlaybackLoadFailure(onRetry: () -> Unit) = StartupLoadFailure(
+    title = strings.playerStatusInitFailed,
+    message = strings.playbackLoadFailedAtStartup,
+    onRetry = onRetry,
+)
+
+@Composable
+private fun StartupLoadFailure(title: String, message: String, onRetry: () -> Unit) {
     RedefineNCMTheme {
         SystemBarIcons(darkBackground = MaterialTheme.colorScheme.surface.luminance() < 0.5f)
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
@@ -34,8 +48,8 @@ fun SettingsLoadFailure(onRetry: () -> Unit) {
                 contentAlignment = Alignment.Center,
             ) {
                 ExpressiveStatePanel(
-                    title = strings.settingsLoadFailed,
-                    message = strings.settingsLoadFailedAtStartup,
+                    title = title,
+                    message = message,
                     icon = AppIcons.ErrorOutline,
                     tone = ExpressiveStateTone.Error,
                     actionLabel = strings.retry,

@@ -33,6 +33,7 @@ interface LyricSurface {
         isPlaying: Boolean = true,
         positionMs: Long = 0L,
         durationMs: Long = -1L,
+        trackId: String? = null,
     )
 
     /** Take the lyric display down. */

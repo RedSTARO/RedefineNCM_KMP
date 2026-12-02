@@ -28,6 +28,8 @@ struct LyricActivityAttributes: ActivityAttributes {
         /// When the track was at its start, by this update's clock. While playing, the widget
         /// moves the progress bar from here.
         var progressStart: Date?
+        /// Provider-qualified media identity; old activities do not have it.
+        var trackId: String?
     }
 
     var appName: String = "RedefineNCM"

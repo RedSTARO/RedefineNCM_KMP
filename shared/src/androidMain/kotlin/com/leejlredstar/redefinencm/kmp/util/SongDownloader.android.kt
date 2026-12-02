@@ -43,7 +43,7 @@ actual object SongDownloader {
         require(item.url.isNotBlank()) { strings.downloadUrlEmpty }
 
         val context = KoinPlatform.getKoin().get<Context>()
-        val requestedExtension = extensionFromUrl(item.url)
+        val requestedExtension = managedAudioExtensionFromUrl(item.url)
         val partialFile = partialDownloadFile(context, item)
 
         findDownloadedSongSnapshot(item.id)?.let { existing ->
@@ -380,11 +380,12 @@ private suspend fun publishLegacyFile(
 
     val target = File(dir, fileName)
     // An empty file under the song's name is a failed earlier write, not the song: replace it.
-    if (target.exists() && target.length() > 0L) {
+    if (isAndroidRegularFile(target) && target.length() > 0L) {
         deletePartialArtifacts(partialFile)
         return DownloadedSongFile(fileName = fileName, uri = target.toURI().toString())
     }
-    val publishingFile = File(dir, "$fileName.publishing")
+    if (target.exists() && !isAndroidRegularFile(target)) error(strings.downloadNameTaken(fileName))
+    val publishingFile = File.createTempFile(".$fileName.", ".publishing", dir)
     var targetCommitted = false
 
     try {
@@ -415,12 +416,13 @@ private fun deleteStalePendingMediaRows(context: Context, songId: Long) {
         "${MediaStore.MediaColumns.RELATIVE_PATH} = ? AND " +
         "${MediaStore.MediaColumns.IS_PENDING} = 1"
     val selectionArgs = arrayOf("$songId.%", DOWNLOAD_RELATIVE_PATH)
+    val projection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME)
     // MediaStore leaves pending rows out of every query unless asked to include them, even for
     // the app that owns them, so without this the stale rows were never found.
     val cursor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         context.contentResolver.query(
             collection,
-            arrayOf(MediaStore.MediaColumns._ID),
+            projection,
             Bundle().apply {
                 putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
                 putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
@@ -432,7 +434,7 @@ private fun deleteStalePendingMediaRows(context: Context, songId: Long) {
         @Suppress("DEPRECATION")
         context.contentResolver.query(
             MediaStore.setIncludePending(collection),
-            arrayOf(MediaStore.MediaColumns._ID),
+            projection,
             selection,
             selectionArgs,
             null,
@@ -440,8 +442,11 @@ private fun deleteStalePendingMediaRows(context: Context, songId: Long) {
     } ?: error("MediaStore pending query returned no cursor")
     val pendingUris = cursor.use {
         val idIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+        val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
         buildList<Uri> {
             while (cursor.moveToNext()) {
+                val name = cursor.getString(nameIndex) ?: continue
+                if (managedAudioSongId(name) != songId) continue
                 add(ContentUris.withAppendedId(collection, cursor.getLong(idIndex)))
             }
         }

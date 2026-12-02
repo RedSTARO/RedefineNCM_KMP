@@ -3,14 +3,15 @@ package com.leejlredstar.redefinencm.kmp.player
 import com.leejlredstar.redefinencm.kmp.data.PlayerStatus
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 sealed interface PlayerStatusRestoreState {
@@ -19,13 +20,7 @@ sealed interface PlayerStatusRestoreState {
     data class Failed(val message: String) : PlayerStatusRestoreState
 }
 
-/**
- * Restores the persisted queue once per process, independently from any screen or account model.
- *
- * Android's MediaSession service awaits this coordinator before exposing transport controls, so a
- * cold-start play command cannot be delivered to an empty player. The restored queue remains
- * paused until the user explicitly continues playback.
- */
+/** Restores the paused queue in process scope, before Android can expose its media session. */
 class PlayerStatusRestorer internal constructor(
     private val awaitSettings: suspend () -> Unit,
     private val playerProvider: () -> PlatformPlayer,
@@ -35,81 +30,69 @@ class PlayerStatusRestorer internal constructor(
     workerDispatcher: CoroutineDispatcher,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + workerDispatcher)
-    private val ready = CompletableDeferred<Unit>()
-    private val mutableState =
-        MutableStateFlow<PlayerStatusRestoreState>(PlayerStatusRestoreState.Loading)
-
+    private val mutableState = MutableStateFlow<PlayerStatusRestoreState>(PlayerStatusRestoreState.Loading)
     val state: StateFlow<PlayerStatusRestoreState> = mutableState.asStateFlow()
 
-    init {
-        scope.launch {
-            var playerInitialized = false
-            try {
-                awaitSettings()
-                val player = withContext(playerDispatcher) { playerProvider() }
-                playerInitialized = true
-                val result = statusLoader()
-                val failure = result.exceptionOrNull()
-                if (failure != null) {
-                    mutableState.value = PlayerStatusRestoreState.Failed(
-                        failure.message ?: strings.playerStatusReadFailed,
-                    )
-                    return@launch
-                }
+    private val attemptLock = Mutex()
+    private var appliedQueue: PlayerStatusRestoreState.Restored? = null
+    private var attempt = startAttempt()
 
-                val status = result.getOrNull()
-                if (status != null) {
-                    val items = status.playlist.map { persisted ->
-                        MediaInfo(
-                            id = persisted.id,
-                            title = persisted.title,
-                            artist = persisted.artist,
-                            albumTitle = persisted.albumTitle,
-                            artworkUri = persisted.artworkUri,
-                            placeholderUri = playbackPlaceholderUri(persisted.id),
-                            duration = persisted.duration,
-                            sourceId = persisted.sourceId,
-                        )
-                    }
-                    withContext(playerDispatcher) {
-                        // A platform service may already have restored or received a new queue.
-                        if (player.queueSnapshot.value.items.isEmpty()) {
-                            player.restoreQueue(
-                                items = items,
-                                startIndex = if (items.isEmpty()) 0 else status.index.coerceIn(0, items.lastIndex),
-                                positionMs = status.position,
-                                shuffle = status.isShuffling,
-                                playOrder = status.playOrder,
-                            )
-                        }
-                    }
-                }
-                mutableState.value = PlayerStatusRestoreState.Restored(status)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                mutableState.value = PlayerStatusRestoreState.Failed(
-                    failure.message ?: strings.playerStatusRestoreFailed,
-                )
-            } finally {
-                if (playerInitialized) {
-                    try {
-                        withContext(playerDispatcher) { onReady() }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        mutableState.value = PlayerStatusRestoreState.Failed(
-                            failure.message ?: strings.playerStatusInitFailed,
-                        )
-                    }
-                }
-                ready.complete(Unit)
-            }
+    private fun startAttempt() = scope.async {
+        mutableState.value = PlayerStatusRestoreState.Loading
+        val outcome = try {
+            val restored = appliedQueue ?: restoreQueue().also { appliedQueue = it }
+            // The view model observes this state, but must not be constructed after a failed read.
+            withContext(playerDispatcher) { onReady() }
+            restored
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            PlayerStatusRestoreState.Failed(failure.message ?: strings.playerStatusRestoreFailed)
         }
+        mutableState.value = outcome
+        outcome
     }
 
-    suspend fun awaitRestored(): PlayerStatusRestoreState {
-        ready.await()
-        return state.value
+    private suspend fun restoreQueue(): PlayerStatusRestoreState.Restored {
+        awaitSettings()
+        val player = withContext(playerDispatcher) { playerProvider() }
+        val status = statusLoader().getOrThrow()
+        if (status != null) {
+            val items = status.playlist.map { persisted ->
+                MediaInfo(
+                    id = persisted.id,
+                    title = persisted.title,
+                    artist = persisted.artist,
+                    albumTitle = persisted.albumTitle,
+                    artworkUri = persisted.artworkUri,
+                    placeholderUri = playbackPlaceholderUri(persisted.id),
+                    duration = persisted.duration,
+                    sourceId = persisted.sourceId,
+                )
+            }
+            withContext(playerDispatcher) {
+                if (player.queueSnapshot.value.items.isEmpty()) {
+                    player.restoreQueue(
+                        items = items,
+                        startIndex = if (items.isEmpty()) 0 else status.index.coerceIn(0, items.lastIndex),
+                        positionMs = status.position,
+                        shuffle = status.isShuffling,
+                        playOrder = status.playOrder,
+                    )
+                }
+            }
+        }
+        return PlayerStatusRestoreState.Restored(status)
+    }
+
+    /** Only an explicit retry replaces a failed attempt; concurrent waiters share each attempt. */
+    suspend fun awaitRestored(retryFailed: Boolean = false): PlayerStatusRestoreState {
+        val current = attemptLock.withLock {
+            if (retryFailed && attempt.isCompleted && state.value is PlayerStatusRestoreState.Failed) {
+                attempt = startAttempt()
+            }
+            attempt
+        }
+        return current.await()
     }
 }

@@ -17,6 +17,8 @@ import numpy as np
 from ai_edge_litert.compiled_model import CompiledModel
 from ai_edge_litert.hardware_accelerator import HardwareAccelerator
 
+from model_parity import compare_logits
+
 FRAMES, MELS = 750, 128
 
 
@@ -30,7 +32,10 @@ def run(path, accelerator, x):
     for _ in range(5):
         model.run_by_index(0, inputs, outputs)
     ms = (time.perf_counter() - start) / 5 * 1000
-    y = np.asarray(outputs[0].read(FRAMES * 2, np.float32)).reshape(FRAMES, 2)
+    y = np.asarray(outputs[0].read(FRAMES * 2, np.float32))
+    if y.shape != (FRAMES * 2,) or not np.isfinite(y).all():
+        raise SystemExit(f"invalid LiteRT output shape or values: {y.shape}")
+    y = y.reshape(1, FRAMES, 2)
     return model.is_fully_accelerated(), ms, y
 
 
@@ -45,16 +50,15 @@ def main():
     print(f"CPU: {cpu_ms:.1f} ms per chunk")
     if args.reference:
         _, _, ref = run(args.reference, HardwareAccelerator.CPU, x)
-        print(f"against the reference on the CPU: max |diff| = {np.abs(cpu - ref).max():.2e}")
-        if np.abs(cpu - ref).max() > 1e-3:
-            raise SystemExit("the model no longer computes what the reference does")
+        compare_logits("reference CPU parity", ref, cpu, shape=(1, FRAMES, 2),
+                       max_abs=1e-3, sign_margin=1e-3)
 
     full, gpu_ms, gpu = run(args.model, HardwareAccelerator.GPU, x)
-    agreement = ((gpu > 0) == (cpu > 0)).mean()
-    print(f"GPU: fully accelerated = {full}, {gpu_ms:.1f} ms per chunk, "
-          f"max |gpu - cpu| = {np.abs(gpu - cpu).max():.3f}, sign agreement = {agreement:.5f}")
+    print(f"GPU: fully accelerated = {full}, {gpu_ms:.1f} ms per chunk")
     if not full:
         raise SystemExit("some ops of this model run on the CPU")
+    compare_logits("GPU parity", cpu, gpu, shape=(1, FRAMES, 2),
+                   max_abs=0.20, min_sign=0.995, sign_margin=0.05)
 
 
 if __name__ == "__main__":

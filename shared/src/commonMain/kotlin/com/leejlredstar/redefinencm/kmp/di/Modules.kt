@@ -108,21 +108,11 @@ val sharedModule = module {
     // QQ Music talks to a backend the user self-hosts, addressed by a setting rather than a
     // constant so it works the same way the NetEase server address already does.
     single {
-        val settings = get<PlatformSettings>()
         val koin = getKoin()
+        val slot = get<QQCredentialSlot>()
         QQMusicApi(
-            client = get<ExternalHttpClient>().client,
-            baseUrl = {
-                settings.getStringAsync(SettingKeys.QQ_SERVER, SettingKeys.QQ_SERVER_DEFAULT)
-            },
-            // A browser cannot send the header; asking it to would only fail the request.
-            cookie = {
-                if (getPlatform().canSendCookieHeader) {
-                    settings.getStringAsync(SettingKeys.QQ_COOKIE, "")
-                } else {
-                    ""
-                }
-            },
+            client = get<ExternalHttpClient>().gatewayClient,
+            gatewaySession = { slot.gatewaySession(getPlatform().canSendCookieHeader) },
             // Resolved lazily: the renewer calls this API itself.
             onRejected = { rejected -> koin.get<QQCredentialRenewer>().renewAfterRejection(rejected) },
         )
@@ -137,14 +127,16 @@ val sharedModule = module {
 
     // Repository
     single { MetadataCache(get(), get()) }
-    single { Repository(get(), get(), get()) }
+    single { Repository(get(), get(), get(), get<NeteaseCredentialSlot>()) }
 
     // Credential slots, kept as their own singletons because the QQ renewer writes through its
     // slot directly. NetEase's restarts account work through the main view model, resolved lazily
     // so the slot does not pull the view-model graph up at startup.
     single {
         val koin = getKoin()
-        NeteaseCredentialSlot(get()) { koin.get<MainViewModel>().refreshAccount() }
+        val settings = get<PlatformSettings>()
+        val webServer = if (getPlatform().canSendCookieHeader) null else settings.getString(SettingKeys.SERVER, DEFAULT_NCM_SERVER)
+        NeteaseCredentialSlot(settings, webServer) { koin.get<MainViewModel>().refreshAccount() }
     }
     single { QQCredentialSlot(get()) }
 
@@ -262,13 +254,14 @@ val sharedModule = module {
     // The device-local account owns what never leaves this device; it has a name and no login,
     // and a library of playlists and favourites whose tracks may come from any provider.
     single { LocalAccount(get()) }
-    single { LocalLibraryStore(get()) }
+    single { LocalLibraryStore(get(), localAccount = get()) }
 
     single { LocalMediaAssets(get()) }
-    single { LyricResolver(get(), get(), get(), get()) }
+    single { com.leejlredstar.redefinencm.kmp.lyric.LyricSourceModeGate() }
+    single { LyricResolver(get(), get(), get(), get(), get()) }
 
     // Download queue: one process-wide queue drives the manager page and row status chips.
-    single { SongDownloadManager(get(), get(), get(), get()) }
+    single { SongDownloadManager(get(), get(), get(), get(), get()) }
 
     // Player: shared in-memory default (no real audio). A platform that implements a real
     // PlatformPlayer should bind it in platformModule() and remove this default (or load with
@@ -320,11 +313,11 @@ val sharedModule = module {
     factory { (provider: MusicProviderId) -> LoginViewModel(provider, get(), get(), get(), get()) }
     // Single（与原版单 Activity 共享一个 MainViewModel 一致）：各屏共享搜索/歌单/推荐状态，
     // init 中的 UID 解析与播放状态恢复只执行一次。
-    single { MainViewModel(get(), get(), get(), get(), get(), get(), get()) }
+    single { MainViewModel(get(), get(), get(), get(), get(), get(), get(), get(), get()) }
     // Single: the now-playing state is global (only one song plays at a time).
     // The eager status restorer resolves this singleton after settings and queue restoration, so
     // restored/background playback also resolves lyrics without waiting for a screen composition.
-    single { NowPlayingViewModel(get(), get(), get(), get(), get(), get(), get(), get(), get()) }
+    single { NowPlayingViewModel(get(), get(), get(), get(), get(), get(), get(), get(), get(), get()) }
     // Factory: recording and cancellation are scoped to one pushed recognition page.
     factory { SongRecognitionViewModel(get(), get(), get()) }
     // Single: the settings summary and the accounts page read the same account state.

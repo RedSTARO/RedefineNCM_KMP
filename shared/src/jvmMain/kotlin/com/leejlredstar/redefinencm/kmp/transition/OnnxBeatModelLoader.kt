@@ -182,8 +182,11 @@ private class OnnxBeatActivationModel(
             OnnxTensor.createTensor(environment, FloatBuffer.wrap(spectrogram), shape).use { input ->
                 session.run(mapOf("spectrogram" to input)).use { result ->
                     val output = result[0] as OnnxTensor
+                    require(output.info.shape.contentEquals(longArrayOf(1, BEAT_MODEL_CHUNK_FRAMES.toLong(), 2))) {
+                        "Unexpected ONNX beat model output shape"
+                    }
                     val buffer = output.floatBuffer
-                    return FloatArray(buffer.remaining()).also { buffer.get(it) }
+                    return FloatArray(buffer.remaining()).also { buffer.get(it) }.also(::validateBeatLogits)
                 }
             }
         }

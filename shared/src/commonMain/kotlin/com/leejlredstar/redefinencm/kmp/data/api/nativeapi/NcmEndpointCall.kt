@@ -56,3 +56,14 @@ internal data class NcmEndpointCall(
     val responseKind: NcmEndpointResponseKind = NcmEndpointResponseKind.IDENTITY,
     val action: NcmEndpointAction = NcmEndpointAction.REQUEST,
 )
+
+/** Explicit safe replay set; never infer idempotence from the transport method (usually POST). */
+internal val NcmEndpointCall.mayRetryAnonymous: Boolean
+    get() = uri in anonymousReadPaths ||
+        uri.startsWith("/api/artist/albums/") || uri.startsWith("/api/v1/album/")
+
+private val anonymousReadPaths = setOf(
+    "/api/cloudsearch/pc", "/api/v6/playlist/detail", "/api/v3/song/detail",
+    "/api/song/enhance/player/url/v1", "/api/song/lyric", "/api/song/lyric/v1",
+    "/api/artist/head/info/get", "/api/artist/top/song", "/api/artist/albums",
+)

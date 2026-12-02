@@ -217,6 +217,50 @@ class SongRecognitionViewModelTest {
     }
 
     @Test
+    fun cancellingWaitsForRecorderCleanupBeforeResumingPlayback() = runTest {
+        val player = InMemoryPlatformPlayer(scope = backgroundScope)
+        player.setQueue(listOf(MediaInfo("song", "Song", "Artist")))
+        player.play()
+        val mayRelease = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<Unit>()
+        val model = SongRecognitionViewModel(
+            recorder = object : MicrophoneRecorder {
+                override suspend fun capture(durationMillis: Long, onProgress: (Long, Float) -> Unit): CapturedPcm {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        withContext(NonCancellable) { mayRelease.await(); released.complete(Unit) }
+                    }
+                }
+            },
+            player = player,
+            matchAudio = { _, _ -> error("A cancelled capture should not be matched") },
+            prepareSamples = { captured, _ -> captured.monoSamples },
+            generateFingerprint = { "test-fingerprint" },
+            processingDispatcher = StandardTestDispatcher(testScheduler),
+            scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
+        )
+        try {
+            model.beginPermissionRequest()
+            model.onPermissionResult(true)
+            runCurrent()
+            assertIs<SongRecognitionUiState.Listening>(model.uiState.value)
+            model.cancelRecognition()
+            runCurrent()
+            assertFalse(released.isCompleted)
+            assertFalse(player.isPlaying.value)
+            mayRelease.complete(Unit)
+            runCurrent()
+            assertTrue(released.isCompleted)
+            assertTrue(player.isPlaying.value)
+        } finally {
+            mayRelease.complete(Unit)
+            model.close()
+            player.release()
+        }
+    }
+
+    @Test
     fun aMatchFinishingAfterFocusLossCannotStartAnotherCapture() = runTest {
         val player = InMemoryPlatformPlayer(scope = backgroundScope)
         player.setQueue(listOf(MediaInfo("song", "Song", "Artist")))

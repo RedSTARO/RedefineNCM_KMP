@@ -2,6 +2,8 @@ package com.leejlredstar.redefinencm.kmp.util
 
 import androidx.compose.runtime.Composable
 
+internal const val MAX_SETTINGS_BACKUP_BYTES = 32 * 1024 * 1024
+
 /**
  * Returns a lambda that launches the platform file picker for a JSON settings file.
  * [onImported] is called with the raw file text on success, and [onFailed] when a file was chosen

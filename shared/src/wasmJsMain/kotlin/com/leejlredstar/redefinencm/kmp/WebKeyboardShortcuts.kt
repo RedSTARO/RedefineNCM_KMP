@@ -28,15 +28,22 @@ internal fun installWebKeyboardShortcuts(player: PlatformPlayer) {
 
 @JsFun(
     """(onShortcut) => {
+        let spaceArmed = false;
+        const typing = event => event.target instanceof HTMLElement &&
+            (event.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(event.target.tagName));
+        window.addEventListener("blur", () => { spaceArmed = false; });
         window.addEventListener("keydown", event => {
-            if (event.defaultPrevented || event.isComposing || event.altKey) return;
-            // Holding an arrow keeps seeking; holding anything else must not toggle over and over.
-            if (event.repeat && !event.code.startsWith("Arrow")) return;
-            const target = event.target;
-            if (target instanceof HTMLElement &&
-                (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) {
+            if (event.code === "Space") {
+                if (!event.repeat) {
+                    spaceArmed = !event.defaultPrevented && !event.isComposing && !event.altKey &&
+                        !event.ctrlKey && !event.metaKey && !event.shiftKey && !typing(event);
+                }
+                if (spaceArmed && !event.defaultPrevented) event.preventDefault();
                 return;
             }
+            if (event.defaultPrevented || event.isComposing || event.altKey || typing(event)) return;
+            // Holding an arrow keeps seeking; other shortcuts are one-shot.
+            if (event.repeat && !event.code.startsWith("Arrow")) return;
             if (event.code === "Escape") {
                 // The page's back handlers answer the browser's back button; Esc goes the same
                 // way, but only while one is there to answer, or it would leave the site.
@@ -49,6 +56,14 @@ internal fun installWebKeyboardShortcuts(player: PlatformPlayer) {
             if (onShortcut(event.code, event.ctrlKey || event.metaKey, event.shiftKey)) {
                 event.preventDefault();
             }
+        });
+        window.addEventListener("keyup", event => {
+            if (event.code !== "Space") return;
+            const armed = spaceArmed;
+            spaceArmed = false;
+            if (armed && !event.defaultPrevented && !event.isComposing && !event.altKey &&
+                !event.ctrlKey && !event.metaKey && !event.shiftKey && !typing(event) &&
+                onShortcut(event.code, false, false)) event.preventDefault();
         });
     }""",
 )

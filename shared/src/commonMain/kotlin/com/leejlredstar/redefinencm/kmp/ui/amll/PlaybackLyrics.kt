@@ -44,13 +44,16 @@ internal data class PlaybackLyricInputs(
         if (scopedState !is LyricUiState.Content) {
             return PlaybackLyrics(scopedState, EmptyPlaybackDocument, emptyList())
         }
+        // TTML already attaches supplements to the exact paragraph/vocal. Its LRC fields are
+        // compatibility projections and cannot distinguish concurrent foreground or backing vocals.
+        val hasEmbeddedSupplements = scopedState.capabilityLevel == LyricCapabilityLevel.TTML_FULL
         return PlaybackLyrics(
             state = scopedState,
             document = buildAmllLyricDocument(
                 lyricMap = lyricMap,
                 wordLines = wordLines,
-                translatedLrc = translatedLrc,
-                romanLrc = romanLrc,
+                translatedLrc = if (hasEmbeddedSupplements) "" else translatedLrc,
+                romanLrc = if (hasEmbeddedSupplements) "" else romanLrc,
                 showTranslated = showTranslated,
                 showRoman = showRoman,
             ),

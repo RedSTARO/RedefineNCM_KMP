@@ -25,10 +25,24 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class AmlldbApiTest {
+    @Test
+    fun revocationDuringDirectLookupDoesNotSendTheFallbackRequest() = runBlocking {
+        val allowed = java.util.concurrent.atomic.AtomicBoolean(true)
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val api = apiWithEngine {
+            calls.incrementAndGet()
+            allowed.set(false)
+            respond("", HttpStatusCode.NotFound)
+        }
+        assertIs<AmlldbTtmlResult.NoMatch>(api.findByNcmId(123L, allowed::get))
+        assertEquals(1, calls.get())
+    }
+
     /** The expected copy below is the Chinese, so the test pins it whatever the machine's language. */
     @BeforeTest
     fun showChinese() {

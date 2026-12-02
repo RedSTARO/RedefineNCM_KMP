@@ -1,89 +1,68 @@
 package com.leejlredstar.redefinencm.kmp.data.auth
 
 import com.leejlredstar.redefinencm.kmp.data.api.QQMusicApi
-import com.leejlredstar.redefinencm.kmp.util.cookieFingerprint
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * Keeps the QQ account the app holds alive.
- *
- * The gateway renews only the accounts installed in its own pool; an account sent per request is
- * the caller's to renew. Two paths do it:
- *
- * - [ensureFresh] asks `/login/check_expired` before the first call that would use a credential,
- *   once per credential rather than once per process, so an account signed in or pasted after
- *   the first QQ call is checked too.
- * - [renewAfterRejection] runs when the gateway refuses a signed-in request, so a key that expires
- *   mid-session is renewed then rather than at the next launch. Also once per credential, so a
- *   gateway that refuses everything cannot turn every request into a renewal.
- *
- * A renewed credential is written with [ProviderCredentialSlot.replace] against the value the
- * renewal started from. If the user signed out or switched accounts meanwhile, the answer is
- * dropped instead of written over their choice.
- *
- * Both paths are time-bounded: the first QQ call may be resolving a stream on the player's IO
- * thread, where Android waits under `runBlocking`.
- */
+/** Renews only the signed-in account and gateway that initiated the operation. */
 class QQCredentialRenewer(
-    /** Resolved lazily: the API calls back into [renewAfterRejection] when a request is refused. */
     private val api: () -> QQMusicApi,
     private val slot: ProviderCredentialSlot,
     private val budgetMillis: Long = DefaultBudgetMillis,
 ) {
     private val lock = Mutex()
+    private var checked: QQGatewaySession? = null
+    private var refused: QQGatewaySession? = null
 
-    /** The credential whose expiry has been asked about, by fingerprint. */
-    private var checked: Long? = null
-
-    /** The credential whose refusal has already started a renewal, by fingerprint. */
-    private var rejected: Long? = null
-
-    /** Renews the stored credential if the gateway says it has expired; asks once per credential. */
     suspend fun ensureFresh() {
-        lock.withLock {
-            val stored = slot.read()
-            val fingerprint = cookieFingerprint(stored)
-            if (fingerprint == checked) return
-            checked = fingerprint
-            if (!renewable(stored)) return
-            withTimeoutOrNull(budgetMillis) {
-                if (api().credentialExpired() == true) renew(stored)
+        withTimeoutOrNull(budgetMillis) {
+            lock.withLock {
+                val initial = api().session() ?: return@withLock
+                if (checked?.matches(initial) == true || refused?.matches(initial) == true ||
+                    QQCredential.parse(initial.credential)?.canRefresh != true) return@withLock
+                when (api().credentialExpired(initial)) {
+                    false -> checked = initial
+                    true -> renew(initial)
+                    null -> Unit // No definitive answer; a later call can try again.
+                }
+                Unit
             }
         }
     }
 
-    /**
-     * The gateway refused a request sent with [rejectedCredential]. True when the request is worth
-     * sending once more with whatever is stored now: either this call renewed the credential, or
-     * the stored one had already changed (another renewal, or another account) since the request
-     * left.
-     */
-    suspend fun renewAfterRejection(rejectedCredential: String): Boolean = lock.withLock {
-        val stored = slot.read()
-        if (stored != rejectedCredential) return@withLock stored.isNotBlank()
-        val fingerprint = cookieFingerprint(stored)
-        if (fingerprint == rejected || !renewable(stored)) return@withLock false
-        rejected = fingerprint
-        withTimeoutOrNull(budgetMillis) { renew(stored) } == true
-    }
+    internal suspend fun renewAfterRejection(initial: QQGatewaySession): QQGatewaySession? =
+        withTimeoutOrNull(budgetMillis) {
+            lock.withLock {
+                val current = api().session()?.takeIf { it.sameContext(initial) } ?: return@withLock null
+                val previous = QQCredential.parse(initial.credential) ?: return@withLock null
+                val account = QQCredential.parse(current.credential) ?: return@withLock null
+                if (account.musicId != previous.musicId) return@withLock null
+                if (!current.matches(initial)) return@withLock current // Another renewal won.
+                if (refused?.matches(initial) == true || !account.canRefresh) return@withLock null
+                renew(initial)
+            }
+        }
 
-    private fun renewable(stored: String): Boolean = QQCredential.parse(stored)?.canRefresh == true
-
-    private suspend fun renew(expected: String): Boolean {
-        val previous = QQCredential.parse(expected)
-        val renewed = api().refreshCredential()
-            ?.let(QQCredential::fromGateway)
-            ?.takeIf { it.isSignedIn }
-            // A renewal answer need not repeat the encrypted UIN; the account has not changed.
-            ?.let { it.copy(encryptUin = it.encryptUin.ifBlank { previous?.encryptUin.orEmpty() }) }
-            ?.toCookieHeader()
-            ?: return false
-        val written = slot.replace(expected, renewed).getOrDefault(false)
-        // A key issued a moment ago is not worth asking about again.
-        if (written) checked = cookieFingerprint(renewed)
-        return written
+    private suspend fun renew(expected: QQGatewaySession): QQGatewaySession? {
+        val previous = QQCredential.parse(expected.credential) ?: return null
+        val response = api().refresh(expected)
+        val account = response.credential?.let(QQCredential::fromGateway)
+        if (response.refused || (account != null && (!account.isSignedIn || account.musicId != previous.musicId))) {
+            refused = expected
+            return null
+        }
+        val renewed = account?.let { it.copy(encryptUin = it.encryptUin.ifBlank { previous.encryptUin }) }
+            ?.toCookieHeader() ?: return null
+        if (renewed == expected.credential) {
+            refused = expected
+            return null
+        }
+        if (api().session()?.matches(expected) != true) return null
+        val written = if (slot is QQCredentialSlot) slot.replaceGatewayCredential(expected, renewed)
+            else slot.replace(expected.credential, renewed)
+        if (!written.getOrDefault(false)) return null
+        return QQGatewaySession(expected.root, renewed, expected.generation).also { checked = it }
     }
 
     companion object {

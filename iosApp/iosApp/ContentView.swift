@@ -11,24 +11,52 @@ private extension Notification.Name {
     static let settingsExportFailed = Notification.Name("RedefineNCMSettingsExportFailed")
 }
 
+private let settingsBackupByteLimit = 32 * 1024 * 1024
+private let settingsBackupQueue = DispatchQueue(label: "RedefineNCM.SettingsBackup", qos: .userInitiated)
+
+private func readSettingsBackup(_ url: URL) throws -> String {
+    let accessing = url.startAccessingSecurityScopedResource()
+    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+    var coordinationError: NSError?
+    var result: Result<String, Error> = .failure(CocoaError(.fileReadUnknown))
+    NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &coordinationError) { fileURL in
+        result = Result {
+            let metadata = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard metadata.isRegularFile == true, (metadata.fileSize ?? 0) <= settingsBackupByteLimit else {
+                throw CocoaError(.fileReadTooLarge)
+            }
+            let file = try FileHandle(forReadingFrom: fileURL)
+            defer { try? file.close() }
+            var data = Data()
+            while let chunk = try file.read(upToCount: min(65_536, settingsBackupByteLimit - data.count + 1)), !chunk.isEmpty {
+                guard chunk.count <= settingsBackupByteLimit - data.count else { throw CocoaError(.fileReadTooLarge) }
+                data.append(chunk)
+            }
+            guard let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
+            return text
+        }
+    }
+    if let coordinationError { throw coordinationError }
+    return try result.get()
+}
+
 private struct SettingsBackupDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }
-    let json: String
+    let data: Data
 
-    init(json: String) {
-        self.json = json
+    init(data: Data) {
+        self.data = data
     }
 
     init(configuration: ReadConfiguration) throws {
-        guard let data = configuration.file.regularFileContents,
-              let text = String(data: data, encoding: .utf8) else {
-            throw CocoaError(.fileReadCorruptFile)
+        guard let data = configuration.file.regularFileContents, data.count <= settingsBackupByteLimit else {
+            throw CocoaError(.fileReadTooLarge)
         }
-        json = text
+        self.data = data
     }
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: Data(json.utf8))
+        FileWrapper(regularFileWithContents: data)
     }
 }
 
@@ -42,8 +70,9 @@ struct ComposeView: UIViewControllerRepresentable {
 
 struct ContentView: View {
     @State private var importingSettings = false
+    @State private var importRequest: String?
     @State private var exportingSettings = false
-    @State private var exportDocument = SettingsBackupDocument(json: "{}")
+    @State private var exportDocument = SettingsBackupDocument(data: Data())
 
     var body: some View {
         ComposeView()
@@ -61,6 +90,8 @@ struct ContentView: View {
                 allowedContentTypes: [.json],
                 allowsMultipleSelection: false
             ) { result in
+                guard let request = importRequest else { return }
+                importRequest = nil
                 let urls: [URL]
                 switch result {
                 case .success(let chosen):
@@ -68,27 +99,36 @@ struct ContentView: View {
                 case .failure(let error):
                     // Cancelling is not a failure; anything else is reported, not swallowed.
                     if (error as? CocoaError)?.code != .userCancelled {
-                        NotificationCenter.default.post(name: .settingsImportFailed, object: nil)
+                        NotificationCenter.default.post(name: .settingsImportFailed, object: nil, userInfo: ["request": request])
                     }
                     return
                 }
                 guard let url = urls.first else { return }
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                guard let json = try? String(contentsOf: url, encoding: .utf8) else {
-                    NotificationCenter.default.post(name: .settingsImportFailed, object: nil)
-                    return
+                settingsBackupQueue.async {
+                    let result = Result { try readSettingsBackup(url) }
+                    DispatchQueue.main.async {
+                        switch result {
+                        case .success(let json):
+                            NotificationCenter.default.post(name: .settingsImported, object: nil, userInfo: ["json": json, "request": request])
+                        case .failure:
+                            NotificationCenter.default.post(name: .settingsImportFailed, object: nil, userInfo: ["request": request])
+                        }
+                    }
                 }
-                NotificationCenter.default.post(
-                    name: .settingsImported,
-                    object: nil,
-                    userInfo: ["json": json]
-                )
             }
             .onReceive(NotificationCenter.default.publisher(for: .requestSettingsExport)) { note in
                 guard let json = note.userInfo?["json"] as? String else { return }
-                exportDocument = SettingsBackupDocument(json: json)
-                exportingSettings = true
+                settingsBackupQueue.async {
+                    let data = json.utf8.count <= settingsBackupByteLimit ? Data(json.utf8) : nil
+                    DispatchQueue.main.async {
+                        guard let data else {
+                            NotificationCenter.default.post(name: .settingsExportFailed, object: nil)
+                            return
+                        }
+                        exportDocument = SettingsBackupDocument(data: data)
+                        exportingSettings = true
+                    }
+                }
             }
             .fileExporter(
                 isPresented: $exportingSettings,

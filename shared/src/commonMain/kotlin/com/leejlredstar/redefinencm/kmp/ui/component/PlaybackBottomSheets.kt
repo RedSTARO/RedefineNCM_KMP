@@ -183,8 +183,12 @@ internal fun QueuePanelContent(
             )
         }
     }
-    val reorder = remember(listState) { QueueReorderState(listState) }
-    LaunchedEffect(playlist) { reorder.settle() }
+    val leadingItems = if (android) 1 else 0
+    // A player-side queue change invalidates play-order indices captured by the gesture.
+    val reorder = remember(listState, queueEntries, shuffleEnabled, leadingItems) {
+        QueueReorderState(listState, leadingItems)
+    }
+    val latestActions by rememberUpdatedState(actions)
     // A move the player did not take would otherwise leave the copy on screen for good.
     LaunchedEffect(reorder.working, reorder.draggingKey) {
         if (reorder.working != null && reorder.draggingKey == null) {
@@ -203,7 +207,7 @@ internal fun QueuePanelContent(
         if (android && currentIndex == lastFollowedIndex) return@LaunchedEffect
         if (currentIndex >= 0 && currentIndex < playlist.size && reorder.working == null) {
             // At the start of the queue, retain the title and clear button before the first song.
-            listState.scrollToItem(currentIndex + if (android && currentIndex > 0) 1 else 0)
+            listState.scrollToItem(if (currentIndex == 0) 0 else currentIndex + leadingItems)
             lastFollowedIndex = currentIndex
         }
     }
@@ -265,14 +269,14 @@ internal fun QueuePanelContent(
                     },
                     onRemove = { if (reorder.working == null) actions.onRemove(index) },
                     onMove = { to -> if (reorder.working == null) actions.onMove(index, to) },
-                    dragHandle = Modifier.pointerInput(entry.key) {
+                    dragHandle = Modifier.pointerInput(entry.key, reorder) {
                         detectDragGestures(
                             onDragStart = { reorder.start(currentShown, entry.key) },
                             onDrag = { change, amount ->
                                 change.consume()
                                 reorder.drag(amount.y)
                             },
-                            onDragEnd = { reorder.end()?.let { (from, to) -> actions.onMove(from, to) } },
+                            onDragEnd = { reorder.end()?.let { (from, to) -> latestActions.onMove(from, to) } },
                             onDragCancel = reorder::cancel,
                         )
                     },
@@ -442,8 +446,13 @@ private fun QueueRow(
  * A drag in progress over the queue: the reordered copy of the list, the row being dragged and
  * how far it sits from where the layout put it.
  */
+internal fun queueRowAtLazyIndex(keys: List<String>, leadingItems: Int, lazyIndex: Int, key: Any): Int? {
+    val index = lazyIndex - leadingItems
+    return index.takeIf { keys.getOrNull(it) == key }
+}
+
 @Stable
-private class QueueReorderState(private val listState: LazyListState) {
+private class QueueReorderState(private val listState: LazyListState, private val leadingItems: Int) {
     var working by mutableStateOf<List<QueueSheetEntry>?>(null)
         private set
     var draggingKey by mutableStateOf<String?>(null)
@@ -467,17 +476,14 @@ private class QueueReorderState(private val listState: LazyListState) {
         dragOffset += delta
         val visible = listState.layoutInfo.visibleItemsInfo
         val dragged = visible.firstOrNull { it.key == key } ?: return
-        val from = list.indexOfFirst { it.key == key }
-        // The previous step has to reach the layout before the next one is judged against it.
-        if (dragged.index != from) return
+        val keys = list.map(QueueSheetEntry::key)
+        // Match both occurrence key and play-order index; the layout may still show the old order.
+        val from = queueRowAtLazyIndex(keys, leadingItems, dragged.index, dragged.key) ?: return
         val middle = dragged.offset + dragOffset + dragged.size / 2f
         val target = visible.firstOrNull { item ->
-            item.key != key &&
-                list.any { it.key == item.key } &&
-                middle > item.offset &&
-                middle < item.offset + item.size
+            item.key != key && middle > item.offset && middle < item.offset + item.size
         } ?: return
-        val to = list.indexOfFirst { it.key == target.key }
+        val to = queueRowAtLazyIndex(keys, leadingItems, target.index, target.key) ?: return
         working = list.toMutableList().apply { add(to, removeAt(from)) }
         // The row is laid out in the neighbour's place next; keep it under the pointer.
         dragOffset += dragged.offset - target.offset

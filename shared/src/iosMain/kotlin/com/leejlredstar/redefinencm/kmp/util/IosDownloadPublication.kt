@@ -10,6 +10,7 @@ import platform.Foundation.NSFileType
 import platform.Foundation.NSFileTypeRegular
 import platform.Foundation.NSNumber
 import platform.Foundation.NSURL
+import platform.Foundation.NSUUID
 import platform.posix.remove
 import platform.posix.rename
 
@@ -30,25 +31,22 @@ internal fun publishIosDownload(
     if (!onReadyToPublish()) throw CancellationException(strings.downloadCanceledNotSaved)
 
     val targetPath = "$directory/$fileName"
-    val partPath = "$targetPath.$taskIdentifier.part"
-    try {
-        // A surviving background task may finish after a later task already saved this song.
-        // Match the downloader's existing-file policy and retain that complete audio.
-        if ((iosRegularDownloadFileSize(targetPath) ?: 0L) <= 0L) {
-            remove(partPath)
-            val moved = NSFileManager.defaultManager.moveItemAtURL(
-                srcURL = temporaryUrl,
-                toURL = NSURL.fileURLWithPath(partPath),
-                error = null,
-            )
-            check(moved) { strings.backgroundDownloadMoveFailed }
+    val partPath = "$targetPath.$taskIdentifier.${NSUUID.UUID().UUIDString}.part"
+    val manager = NSFileManager.defaultManager
+    val attributes = manager.attributesOfItemAtPath(targetPath, error = null)
+    check(attributes == null || attributes[NSFileType] == NSFileTypeRegular) { strings.backgroundDownloadSaveFailed }
+    // A restored task can finish after another task already saved this song.
+    if ((iosRegularDownloadFileSize(targetPath) ?: 0L) <= 0L) {
+        val moved = manager.moveItemAtURL(temporaryUrl, NSURL.fileURLWithPath(partPath), error = null)
+        check(moved) { strings.backgroundDownloadMoveFailed }
+        try {
             check(rename(partPath, targetPath) == 0) { strings.backgroundDownloadSaveFailed }
+        } finally {
+            // Never unlink a pre-existing staging path, a different task's bytes, or final audio.
+            remove(partPath)
         }
-        return DownloadedSongFile(fileName, NSURL.fileURLWithPath(targetPath).absoluteString)
-    } finally {
-        // Only this task's staging file is disposable; other tasks and final audio are untouched.
-        remove(partPath)
     }
+    return DownloadedSongFile(fileName, NSURL.fileURLWithPath(targetPath).absoluteString)
 }
 
 internal fun iosRegularDownloadFileSize(path: String): Long? {
@@ -57,6 +55,4 @@ internal fun iosRegularDownloadFileSize(path: String): Long? {
     return (attributes[NSFileSize] as? NSNumber)?.longLongValue
 }
 
-internal fun isValidIosDownloadFileName(fileName: String): Boolean = IosDownloadFileName.matches(fileName)
-
-private val IosDownloadFileName = Regex("^[0-9]+[.][A-Za-z0-9]{1,12}$")
+internal fun isValidIosDownloadFileName(fileName: String): Boolean = managedAudioSongId(fileName) != null

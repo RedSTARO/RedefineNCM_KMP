@@ -1,132 +1,91 @@
 package com.leejlredstar.redefinencm.kmp.util
 
+import com.leejlredstar.redefinencm.kmp.i18n.strings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/**
- * In-memory cache of downloaded songs to avoid repeated file-system scans.
- *
- * A platform file check per row would rescan the download folder for every row and make the UI
- * jank when many rows ask for their status during composition. This singleton keeps a
- * process-local snapshot map for O(1) lookups instead. Full directory scans must be triggered by
- * explicit sync points; UI reads never perform disk I/O.
- */
+/** O(1) process-local UI reads; only explicit sync points perform filesystem I/O. */
 object DownloadedSongsCache {
+    private val cache = DownloadedSongIndex(::scanDownloadedSongs)
+    val version: StateFlow<Int> = cache.version
+    fun isDownloaded(songId: Long): Boolean = songId in cache.snapshot()
+    fun snapshot(): Map<Long, DownloadedSongSnapshot> = cache.snapshot()
+    suspend fun ensureInitialized(): DownloadScanResult = cache.ensureInitialized()
+    suspend fun refreshSnapshots(): DownloadScanResult = cache.refreshSnapshots()
+    fun upsert(snapshot: DownloadedSongSnapshot) = cache.upsert(snapshot)
+    fun remove(songId: Long) = cache.remove(songId)
+}
+
+internal class DownloadedSongIndex(private val scan: suspend () -> DownloadScanResult) {
     private data class CacheState(
         val snapshots: Map<Long, DownloadedSongSnapshot> = emptyMap(),
         val revision: Long = 0L,
         val hasSuccessfulScan: Boolean = false,
     )
 
-    // MutableStateFlow.update performs an atomic read-modify-write. A volatile Map alone would
-    // not: concurrent scan/upsert/remove operations could overwrite one another with stale copies.
-    private val cacheState = MutableStateFlow(CacheState())
-    private val initialScanMutex = Mutex()
+    private val state = MutableStateFlow(CacheState())
+    private val scanMutex = Mutex()
+    private val mutableVersion = MutableStateFlow(0)
+    val version: StateFlow<Int> = mutableVersion
 
-    private val _version = MutableStateFlow(0)
-    val version: StateFlow<Int> = _version
+    fun snapshot(): Map<Long, DownloadedSongSnapshot> = state.value.snapshots
 
-    fun isDownloaded(songId: Long): Boolean {
-        return songId in cacheState.value.snapshots
-    }
-
-    fun snapshot(): Map<Long, DownloadedSongSnapshot> = cacheState.value.snapshots
-
-    /**
-     * Performs one successful startup scan before local-first playback makes a network decision.
-     * Failed scans remain retryable; an in-process upsert alone is not treated as a full scan.
-     */
+    /** An upsert alone is not proof that the whole library was ever read. */
     suspend fun ensureInitialized(): DownloadScanResult {
-        if (cacheState.value.hasSuccessfulScan) {
-            return DownloadScanResult.Success(cacheState.value.snapshots.values.toList())
-        }
-        return initialScanMutex.withLock {
-            if (cacheState.value.hasSuccessfulScan) {
-                DownloadScanResult.Success(cacheState.value.snapshots.values.toList())
-            } else {
-                refreshSnapshots()
-            }
+        val current = state.value
+        if (current.hasSuccessfulScan) return current.asSuccess()
+        return scanMutex.withLock {
+            val latest = state.value
+            if (latest.hasSuccessfulScan) latest.asSuccess() else scanLocked()
         }
     }
 
-    suspend fun refreshSnapshots(): DownloadScanResult {
-        val revisionAtStart = cacheState.value.revision
-        return when (val scanResult = scanDownloadedSongs()) {
-            is DownloadScanResult.Failure -> scanResult
-            is DownloadScanResult.Success -> {
-                val scanned = scanResult.snapshots.toSnapshotMap()
-                var applied = cacheState.value.snapshots
-                var changed = false
-                cacheState.update { current ->
-                    // An in-app download/delete completed after this scan started. Keeping that
-                    // newer state is safer than overwriting it with the older scan result.
-                    if (current.revision != revisionAtStart) {
-                        applied = current.snapshots
-                        current
-                    } else {
-                        applied = scanned
-                        changed = current.snapshots != scanned
-                        current.copy(
-                            snapshots = scanned,
-                            revision = current.revision + 1,
-                            hasSuccessfulScan = true,
-                        )
+    suspend fun refreshSnapshots(): DownloadScanResult = scanMutex.withLock { scanLocked() }
+
+    private suspend fun scanLocked(): DownloadScanResult {
+        repeat(3) {
+            val start = state.value
+            when (val result = scan()) {
+                is DownloadScanResult.Failure -> return result
+                is DownloadScanResult.Success -> {
+                    val scanned = linkedMapOf<Long, DownloadedSongSnapshot>()
+                    result.snapshots.forEach { if (it.id !in scanned) scanned[it.id] = it }
+                    val next = start.copy(
+                        snapshots = scanned,
+                        revision = start.revision + 1,
+                        hasSuccessfulScan = true,
+                    )
+                    // Do not substitute the partial in-process state for an invalidated scan:
+                    // downstream callers use Success as evidence that a missing file was deleted.
+                    if (state.compareAndSet(start, next)) {
+                        if (start.snapshots != scanned) bumpVersion()
+                        return next.asSuccess()
                     }
                 }
-                if (changed) bumpVersion()
-                DownloadScanResult.Success(applied.values.toList())
+            }
+        }
+        return DownloadScanResult.Failure(strings.localFileStatusUnknown)
+    }
+
+    fun upsert(snapshot: DownloadedSongSnapshot) = mutate { it + (snapshot.id to snapshot) }
+
+    fun remove(songId: Long) = mutate { it - songId }
+
+    private fun mutate(change: (Map<Long, DownloadedSongSnapshot>) -> Map<Long, DownloadedSongSnapshot>) {
+        while (true) {
+            val current = state.value
+            val updated = change(current.snapshots)
+            // Even removing an uncached ID invalidates an in-flight scan that might return it.
+            if (state.compareAndSet(current, current.copy(snapshots = updated, revision = current.revision + 1))) {
+                if (current.snapshots != updated) bumpVersion()
+                return
             }
         }
     }
 
-    fun upsert(snapshot: DownloadedSongSnapshot) {
-        var changed = false
-        cacheState.update { current ->
-            if (current.snapshots[snapshot.id] == snapshot) {
-                current
-            } else {
-                changed = true
-                current.copy(
-                    snapshots = current.snapshots + (snapshot.id to snapshot),
-                    revision = current.revision + 1,
-                )
-            }
-        }
-        if (!changed) return
-        bumpVersion()
-    }
-
-    fun remove(songId: Long) {
-        var changed = false
-        cacheState.update { current ->
-            if (songId !in current.snapshots) {
-                current
-            } else {
-                changed = true
-                current.copy(
-                    snapshots = current.snapshots - songId,
-                    revision = current.revision + 1,
-                )
-            }
-        }
-        if (!changed) return
-        bumpVersion()
-    }
-
-    private fun List<DownloadedSongSnapshot>.toSnapshotMap(): Map<Long, DownloadedSongSnapshot> {
-        val result = linkedMapOf<Long, DownloadedSongSnapshot>()
-        forEach { snapshot ->
-            if (snapshot.id !in result) {
-                result[snapshot.id] = snapshot
-            }
-        }
-        return result
-    }
-
-    private fun bumpVersion() {
-        _version.update { it + 1 }
-    }
+    private fun CacheState.asSuccess() = DownloadScanResult.Success(snapshots.values.toList())
+    private fun bumpVersion() = mutableVersion.update { it + 1 }
 }

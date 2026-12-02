@@ -180,6 +180,7 @@ private class JvmDynamicCoverDecoder(
         converter: Java2DFrameConverter,
     ) {
         var previousTimestampMicros = -1L
+        val loopGuard = DynamicCoverLoopGuard()
         while (currentCoroutineContext().isActive && !released) {
             awaitPlayback()
 
@@ -188,11 +189,21 @@ private class JvmDynamicCoverDecoder(
                 // Dynamic covers are finite MP4s with loop=true in player.html.
                 // Seeking the same native decoder retains buffers and avoids a
                 // black surface between the last and first frame.
+                if (!loopGuard.mayRewind()) {
+                    _frames.value = null
+                    return
+                }
                 val rewound = runCatching {
                     grabber.setTimestamp(0L)
                     true
                 }.getOrDefault(false)
-                if (!rewound) return
+                if (!rewound) {
+                    _frames.value = null
+                    return
+                }
+                // Pace the loop boundary, including single-frame covers with no timestamp delta.
+                delayWhilePlaying((MICROS_PER_SECOND / grabber.frameRate.takeIf { it > 0.0 }
+                    .orDefault(DEFAULT_FRAME_RATE)).toLong().coerceIn(MIN_FRAME_DELAY_MICROS, MAX_FRAME_DELAY_MICROS))
                 previousTimestampMicros = -1L
                 continue
             }
@@ -215,7 +226,15 @@ private class JvmDynamicCoverDecoder(
             }
             awaitPlayback()
 
-            val bufferedImage = converter.convert(nativeFrame) ?: continue
+            val bufferedImage = converter.convert(nativeFrame)
+            if (bufferedImage == null) {
+                if (!loopGuard.maySkip()) {
+                    _frames.value = null
+                    return
+                }
+                continue
+            }
+            loopGuard.framePresented()
             // toComposeImageBitmap copies BufferedImage pixels, so FFmpeg may safely
             // reuse its native Frame storage on the next grabImage() call.
             _frames.value = bufferedImage.toComposeImageBitmap()
@@ -271,6 +290,21 @@ private class JvmDynamicCoverDecoder(
         const val DEFAULT_FRAME_RATE = 30.0
         const val MIN_FRAME_DELAY_MICROS = 1_000L
         const val MAX_FRAME_DELAY_MICROS = 250_000L
+    }
+}
+
+/** A successful rewind must actually produce another drawable frame before we rewind again. */
+internal class DynamicCoverLoopGuard {
+    private var presentedSinceRewind = false
+    private var skippedFrames = 0
+
+    fun mayRewind(): Boolean = presentedSinceRewind.also { presentedSinceRewind = false }
+
+    fun maySkip(): Boolean = ++skippedFrames < 8
+
+    fun framePresented() {
+        presentedSinceRewind = true
+        skippedFrames = 0
     }
 }
 

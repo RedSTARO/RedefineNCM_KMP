@@ -36,18 +36,20 @@ internal class NativeNcmDispatcher(
         query: Map<String, String>,
         jsonBody: JsonElement? = null,
         credential: String? = null,
+        isCurrent: () -> Boolean = { true },
     ): NcmProtocolResponse {
+        check(isCurrent()) { "NetEase account binding changed" }
         val call = NcmEndpointMapper.map(route, query, jsonBody)
         val account = credential ?: query["cookie"] ?: protocol.credential()
         val response = when (call.action) {
             NcmEndpointAction.QR_CREATE -> createQr(call)
-            NcmEndpointAction.PLAYLIST_TRACK_ALL -> playlistTracks(call, account)
+            NcmEndpointAction.PLAYLIST_TRACK_ALL -> playlistTracks(call, account, isCurrent)
             NcmEndpointAction.AUDIO_MATCH -> audioMatch(call)
             NcmEndpointAction.LOCAL_VERSION -> NcmProtocolResponse(200, buildJsonObject {
                 put("version", "native-4a7d557")
             })
             NcmEndpointAction.SCROBBLE_V1 -> scrobble(call.data, account)
-            NcmEndpointAction.REQUEST, NcmEndpointAction.WEBLOG -> protocol.execute(call, account)
+            NcmEndpointAction.REQUEST, NcmEndpointAction.WEBLOG -> protocol.execute(call, account, isCurrent)
         }
         val status = if (call.responseKind in setOf(NcmEndpointResponseKind.LOGIN_QR_KEY,
                 NcmEndpointResponseKind.LOGIN_QR_CHECK, NcmEndpointResponseKind.AUDIO_MATCH)) 200 else response.status
@@ -67,26 +69,42 @@ internal class NativeNcmDispatcher(
         })
     }
 
-    private suspend fun playlistTracks(call: NcmEndpointCall, account: String): NcmProtocolResponse {
+    private suspend fun playlistTracks(call: NcmEndpointCall, account: String, isCurrent: () -> Boolean): NcmProtocolResponse {
         val data = call.data
         val detail = protocol.execute(NcmEndpointCall("/api/v6/playlist/detail", JsonObject(data.filterKeys {
             it != "limit" && it != "offset"
-        })), account)
+        })), account, isCurrent)
         if (detail.body.jsonObject["code"]?.jsonPrimitive?.intOrNull != 200) return detail
-        val ids = detail.body.jsonObject["playlist"]?.jsonObject?.get("trackIds")?.jsonArray
-            ?: throw IllegalStateException("NetEase playlist did not contain track IDs")
+        val playlist = detail.body.jsonObject["playlist"]?.jsonObject
+        val ids = playlist?.get("trackIds") as? JsonArray ?: return incompletePlaylist()
+        val trackCount = playlist["trackCount"]?.jsonPrimitive?.intOrNull
+        if (ids.size > 100_000 || (trackCount != null && trackCount != ids.size)) return incompletePlaylist()
         val offset = data["offset"]?.jsonPrimitive?.intOrNull ?: 0
-        val limit = data["limit"]?.jsonPrimitive?.intOrNull ?: 1000
-        require(offset >= 0 && limit in 1..100000) { "Invalid playlist pagination" }
-        val selected = ids.drop(offset).take(limit)
-        if (selected.isEmpty()) return NcmProtocolResponse(200, buildJsonObject {
-            put("code", 200); put("songs", JsonArray(emptyList())); put("privileges", JsonArray(emptyList()))
+        val limit = data["limit"]?.jsonPrimitive?.intOrNull ?: 100_000
+        require(offset >= 0 && limit in 1..100_000) { "Invalid playlist pagination" }
+        val songs = mutableListOf<JsonElement>()
+        val privileges = mutableListOf<JsonElement>()
+        for (selected in ids.drop(offset).take(limit).chunked(200)) {
+            val ordered = selected.map { it.jsonObject["id"]?.jsonPrimitive?.longOrNull?.takeIf { id -> id > 0 }
+                ?: return incompletePlaylist() }
+            val c = buildJsonArray {
+                ordered.distinct().forEach { id -> add(buildJsonObject { put("id", id) }) }
+            }.toString()
+            val response = protocol.execute(NcmEndpointCall("/api/v3/song/detail", buildJsonObject { put("c", c) }), account, isCurrent)
+            val body = response.body.jsonObject
+            if (body["code"]?.jsonPrimitive?.intOrNull != 200) return response
+            val byId = (body["songs"] as? JsonArray)?.associateBy { it.jsonObject["id"]?.jsonPrimitive?.longOrNull }
+                ?: return incompletePlaylist()
+            if (byId.keys != ordered.toSet()) return incompletePlaylist()
+            ordered.forEach { songs += byId.getValue(it) }
+            (body["privileges"] as? JsonArray)?.let(privileges::addAll)
+        }
+        return NcmProtocolResponse(200, buildJsonObject {
+            put("code", 200); put("songs", JsonArray(songs)); put("privileges", JsonArray(privileges))
         })
-        val c = buildJsonArray {
-            selected.forEach { item -> add(buildJsonObject { put("id", item.jsonObject.getValue("id")) }) }
-        }.toString()
-        return protocol.execute(NcmEndpointCall("/api/v3/song/detail", buildJsonObject { put("c", c) }), account)
     }
+
+    private fun incompletePlaylist() = NcmProtocolResponse(502, buildJsonObject { put("code", 502) })
 
     private suspend fun audioMatch(call: NcmEndpointCall): NcmProtocolResponse {
         // This is a credential-free special GET, not the regular encrypted API POST.

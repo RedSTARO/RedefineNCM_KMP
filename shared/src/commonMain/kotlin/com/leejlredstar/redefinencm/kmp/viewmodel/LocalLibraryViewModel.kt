@@ -12,7 +12,11 @@ import com.leejlredstar.redefinencm.kmp.player.MediaInfo
 import io.ktor.http.Url
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -60,6 +64,7 @@ class LocalLibraryViewModel(
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
 
+    private var providerImport: Job? = null
     private val _importing = MutableStateFlow(false)
     val importing: StateFlow<Boolean> = _importing.asStateFlow()
 
@@ -78,7 +83,10 @@ class LocalLibraryViewModel(
         // stored switch only, never the default the state above starts from.
         scope.launch {
             localAccount.enabledUpdates().collect { on ->
-                if (!on) _pendingAddition.value = null
+                if (!on) {
+                    _pendingAddition.value = null
+                    providerImport?.cancel()
+                }
             }
         }
     }
@@ -160,15 +168,18 @@ class LocalLibraryViewModel(
      * `https://y.qq.com/n/ryqq/playlist/…`, `https://music.163.com/playlist?id=…`, `qq:…`, or a
      * bare number, which is read as NetEase's the way every bare id in the app is.
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun importPlaylist(reference: String) {
+        if (!enabled.value || _importing.value) return
         val id = parsePlaylistReference(reference)
         if (id == null) {
             _message.value = strings.playlistLinkUnrecognized
             return
         }
         _importing.value = true
-        scope.launch {
+        providerImport = scope.launch(start = CoroutineStart.ATOMIC) {
             try {
+                ensureActive()
                 val playlist = providers.playlistDetail(id)
                 if (playlist == null || playlist.tracks.isEmpty()) {
                     _message.value = strings.providerPlaylistReadFailed(id.provider.displayName)

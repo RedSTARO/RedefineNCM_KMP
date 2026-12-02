@@ -32,6 +32,7 @@ class AccountIdentityTest {
             },
         ),
         baseUrl = { "http://localhost:8080" },
+        cookie = { "musicid=123456; musickey=k; encrypt_uin=7eEFNeSlNKns" },
     )
 
     @Test

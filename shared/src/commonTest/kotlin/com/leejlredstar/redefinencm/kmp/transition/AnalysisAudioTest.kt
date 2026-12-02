@@ -6,6 +6,8 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlinx.coroutines.CancellationException
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -39,6 +41,24 @@ class AnalysisAudioTest {
         val alias = MonoResampler(44_100, 22_050, 2).process(stereoSine(44_100, 1.0, 15_000.0), 44_100)
         val aliasRms = sqrt(alias.drop(1_000).sumOf { (it * it).toDouble() } / (alias.size - 1_000))
         assertTrue(aliasRms < 0.01, "alias rms $aliasRms")
+    }
+
+    @Test
+    fun aLateWinnerStillHasToBeatEarlierSeparatedCandidates() {
+        // Errors [3,3,2,3,1]: the succession 0→2→4 used to forget runner-up 0.
+        val head = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 1f)
+        assertNull(measureSeekErrorMs(head, FloatArray(5) { 1f }, 2.0, 1_000, 2.0))
+    }
+
+    @Test
+    fun seekSearchChecksCancellationInsideItsLongLoop() {
+        var calls = 0
+        assertFailsWith<CancellationException> {
+            measureSeekErrorMs(FloatArray(10_000) { 0.3f }, FloatArray(5_000) { 0.3f }, 5_000.0, 1_000) {
+                if (++calls == 8) throw CancellationException("stop")
+            }
+        }
+        assertEquals(8, calls)
     }
 
     @Test

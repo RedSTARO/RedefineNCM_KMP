@@ -101,10 +101,17 @@ fun LoginScreen(
     val descriptor = viewModel.descriptor
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
+    LaunchedEffect(viewModel, isActive) {
+        if (!isActive) viewModel.invalidateAttempts()
+    }
+    val exit = {
+        viewModel.invalidateAttempts()
+        onBack()
+    }
     LaunchedEffect(finished, isActive) {
         if (finished && isActive) {
             delay(1200)
-            onBack()
+            if (viewModel.finished.value) exit()
         }
     }
 
@@ -118,9 +125,9 @@ fun LoginScreen(
             containerColor = Color.Transparent,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
-                ExpressivePageBar(strings.signIn, onBack, scrollBehavior = scrollBehavior) {
+                ExpressivePageBar(strings.signIn, exit, scrollBehavior = scrollBehavior) {
                     // The page opens automatically for a fresh install; signing in is optional.
-                    if (!signedIn) TextButton(onClick = onBack) { Text(strings.signInLater) }
+                    if (!signedIn) TextButton(onClick = exit) { Text(strings.signInLater) }
                 }
             },
         ) { barPadding ->
@@ -181,7 +188,12 @@ private fun LoginSectionCard(
                     val selected = candidate.id == method.id
                     FilterChip(
                         selected = selected,
-                        onClick = { selectedId = candidate.id },
+                        onClick = {
+                            if (!selected && isActive) {
+                                viewModel.invalidateAttempts()
+                                selectedId = candidate.id
+                            }
+                        },
                         label = { Text(candidate.displayName) },
                         leadingIcon = if (selected) ({ Icon(AppIcons.Check, contentDescription = null) }) else null,
                         shape = MaterialTheme.shapes.small,

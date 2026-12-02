@@ -197,6 +197,7 @@ data class PlaylistDetailPlaylist(
     val name: String = "",
     val coverImgUrl: String = "",
     val trackCount: Long = 0,
+    val trackIds: List<PlaylistTrackId>? = null,
     val playCount: Long = 0,
     val description: String = "",
     val creator: UserPlaylistCreator = UserPlaylistCreator(),
@@ -207,7 +208,11 @@ data class PlaylistDetailPlaylist(
 data class PlaylistTrackAll(
     val code: Int = 0,
     val songs: List<SongDetailSongs> = emptyList(),
+    val completeTrackCount: Int? = null,
 )
+
+@Serializable
+data class PlaylistTrackId(val id: Long = 0)
 
 @Serializable
 data class PlaylistUpdatePlayCount(
@@ -245,6 +250,7 @@ data class SongUrlV1Data(
     val level: String = "",
     val time: Long = 0,
     val size: Long = 0,
+    val md5: String? = null,
 )
 
 @Serializable

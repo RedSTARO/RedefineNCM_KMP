@@ -71,7 +71,8 @@ internal class MediaCodecTrackEndsDecoder(private val context: Context) : TrackE
         // The first frames after a seek can still be warming up the decoder; compare later ones.
         reader.read(framesFor(PROBE_SETTLE_MS))
         val probe = reader.read(framesFor(PROBE_LENGTH_MS))
-        return measureSeekErrorMs(head, probe, landedMs + PROBE_SETTLE_MS, RATE)
+        if (probe.size != framesFor(PROBE_LENGTH_MS)) return null
+        return measureSeekErrorMs(head, probe, landedMs + PROBE_SETTLE_MS, RATE, checkCancelled = reader::ensureActive)
     }
 
     private fun framesFor(ms: Long): Int = (ms * RATE / 1_000L).toInt()
@@ -110,6 +111,8 @@ private class TrackReader(
 
     private var inputDone = false
     private var outputDone = false
+    fun ensureActive() = checkCancelled()
+
     private var resampler: MonoResampler? = null
     private var outputChannels = 0
     private var floatOutput = false

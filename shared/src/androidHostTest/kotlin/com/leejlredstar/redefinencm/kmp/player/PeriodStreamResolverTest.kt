@@ -36,7 +36,7 @@ class PeriodStreamResolverTest {
         providers = registry,
         currentQuality = quality,
         localAudioUri = { _, _ -> local() },
-        onlineUrl = { _, chosen -> online(chosen) },
+        onlineStream = { _, chosen -> online(chosen)?.let { PeriodRemoteStream(it, null) } },
         isActive = { active },
     )
 
@@ -59,13 +59,35 @@ class PeriodStreamResolverTest {
     }
 
     @Test
-    fun aPeriodThatStartedFromADownloadStreamsAtItsQualityOnceTheFileIsGone() = runTest {
+    fun aPeriodThatStartedFromADownloadNeverReopensAStreamAtAnOldByteOffset() = runTest {
         var local: String? = "content://downloads/1"
         val resolver = period({ SoundQuality.LOSSLESS }, { local }, { "https://cdn/${it.name}" })
 
         assertEquals("content://downloads/1", resolver.resolve("1"))
         local = null
-        assertEquals("https://cdn/LOSSLESS", resolver.resolve("1"))
+        assertNull(resolver.resolve("1"))
+        local = "content://downloads/replacement"
+        assertNull(resolver.resolve("1"))
+    }
+
+    @Test
+    fun aRemoteReopenRequiresTheSameActualRepresentation() = runTest {
+        val original = PeriodRepresentation("lossless", 32768, "a".repeat(32))
+        var answer = PeriodRemoteStream("https://cdn.invalid/one", original)
+        val resolver = PeriodStreamResolver(
+            providers = registry,
+            currentQuality = { SoundQuality.LOSSLESS },
+            localAudioUri = { _, _ -> null },
+            onlineStream = { _, _ -> answer },
+            isActive = { true },
+        )
+        assertEquals(answer.uri, resolver.resolve("1"))
+        answer = PeriodRemoteStream("https://cdn.invalid/two", original.copy(actualLevel = "standard", byteSize = 8192))
+        assertNull(resolver.resolve("1"))
+        answer = PeriodRemoteStream("https://cdn.invalid/one", original.copy(md5 = "b".repeat(32)))
+        assertNull(resolver.resolve("1"))
+        answer = PeriodRemoteStream("https://cdn.invalid/renewed", original)
+        assertEquals(answer.uri, resolver.resolve("1"))
     }
 
     @Test

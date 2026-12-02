@@ -54,7 +54,7 @@ class PlaybackLyricsTest {
         val inputs = PlaybackLyricInputs(
             currentMediaId = "track",
             lyricMediaId = "track",
-            state = LyricUiState.Content(3, LyricCapabilityLevel.TTML_FULL),
+            state = LyricUiState.Content(3, LyricCapabilityLevel.NCM_YRC),
             lyricMap = mapOf(2_000L to "ignored fallback"),
             wordLines = listOf(
                 LyricParser.WordLine(
@@ -89,6 +89,27 @@ class PlaybackLyricsTest {
 
         val hidden = inputs.copy(showTranslated = false, showRoman = false).forMedia("track").document
         assertTrue(!hidden.hasTranslatedLyrics && !hidden.hasRomanLyrics)
+    }
+
+    @Test
+    fun ttmlDoesNotReattachLossyLrcProjectionToConcurrentVocals() {
+        val inputs = PlaybackLyricInputs(
+            currentMediaId = "track",
+            lyricMediaId = "track",
+            state = LyricUiState.Content(3, LyricCapabilityLevel.TTML_FULL),
+            wordLines = listOf(
+                wordLine(2_000L, 3_000L, "lead").copy(translatedLyric = "lead translation", romanLyric = "lead reading"),
+                wordLine(2_000L, 3_000L, "backing", isBackground = true).copy(translatedLyric = "backing translation"),
+                wordLine(2_000L, 3_000L, "duet").copy(isDuet = true, romanLyric = "duet reading"),
+            ),
+            translatedLrc = "[00:02.00]lead translation",
+            romanLrc = "[00:02.00]lead reading\n[00:02.00]duet reading",
+            showTranslated = true,
+            showRoman = true,
+        )
+        val lines = inputs.forMedia("track").document.lines.associateBy { it.mainText }
+        assertEquals(listOf("lead translation", "backing translation", null), listOf("lead", "backing", "duet").map { lines.getValue(it).translatedText })
+        assertEquals(listOf("lead reading", null, "duet reading"), listOf("lead", "backing", "duet").map { lines.getValue(it).romanText })
     }
 
     private fun wordLine(start: Long, end: Long, text: String, isBackground: Boolean = false) =

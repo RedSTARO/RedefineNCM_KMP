@@ -10,7 +10,15 @@ import com.leejlredstar.redefinencm.kmp.util.DownloadedSongsCache
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import com.leejlredstar.redefinencm.kmp.util.SettingKeys
 import com.leejlredstar.redefinencm.kmp.util.SoundQuality
+import com.leejlredstar.redefinencm.kmp.util.iosDownloadDirectoryPath
+import com.leejlredstar.redefinencm.kmp.util.isIosDownloadDirectory
+import com.leejlredstar.redefinencm.kmp.util.isLocalArtworkSidecarFileName
+import com.leejlredstar.redefinencm.kmp.util.readIosAsset
 import com.leejlredstar.redefinencm.kmp.util.onlinePlaybackQuality
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.convert
+import kotlinx.cinterop.usePinned
+import kotlinx.coroutines.withContext
 import com.leejlredstar.redefinencm.kmp.util.startNetworkPathMonitor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +38,7 @@ import platform.Foundation.NSNotification
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSNumber
 import platform.Foundation.NSData
-import platform.Foundation.NSFileManager
+import platform.Foundation.create
 import platform.Foundation.NSOperationQueue
 import platform.Foundation.NSURL
 import platform.Foundation.NSURLSession
@@ -797,7 +805,13 @@ class IosAVPlayer(
                 ?.let { songId ->
                     runCatching { localMediaAssets.resolveArtworkUri(songId) }.getOrNull()
                 }
-            val requestedUri = localUri?.takeIf(String::isNotBlank) ?: remoteUri
+            val localPath = localUri?.let { uri ->
+                media.id.toLongOrNull()?.let { id -> trustedIosArtworkPath(uri, id, iosDownloadDirectoryPath()) }
+            }
+            val remoteUrl = remoteUri?.let(NSURL::URLWithString)?.takeIf {
+                it.scheme?.lowercase() in setOf("http", "https") && !it.host.isNullOrBlank()
+            }
+            val requestedUri = if (localPath != null) localUri else remoteUrl?.absoluteString
             if (
                 generation != artworkGeneration ||
                 _currentMedia.value?.id != media.id
@@ -805,15 +819,22 @@ class IosAVPlayer(
                 localUri?.let(localMediaAssets::releaseArtworkUri)
                 return@launch
             }
-            artworkResolveJob = null
             artworkUri = requestedUri
-            val url = requestedUri?.let(NSURL::URLWithString) ?: return@launch
-            if (url.fileURL) {
-                val path = url.path ?: return@launch
-                val data = NSFileManager.defaultManager.contentsAtPath(path) ?: return@launch
-                applyNowPlayingArtwork(data, generation, media.id, requestedUri)
-            } else {
-                artworkTask = NSURLSession.sharedSession.dataTaskWithURL(url) { data, _, error ->
+            if (requestedUri == null) return@launch
+            if (localPath != null) {
+                val data = try {
+                    withContext(Dispatchers.Default) {
+                        if (!isIosDownloadDirectory(localPath.substringBeforeLast('/'))) return@withContext null
+                        runCatching { readIosAsset(localPath) }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { bytes ->
+                            bytes.usePinned { NSData.create(bytes = it.addressOf(0), length = bytes.size.convert()) }
+                        }
+                    }
+                } finally {
+                    localUri?.let(localMediaAssets::releaseArtworkUri)
+                }
+                if (data != null) applyNowPlayingArtwork(data, generation, media.id, requestedUri)
+            } else if (remoteUrl != null) {
+                artworkTask = NSURLSession.sharedSession.dataTaskWithURL(remoteUrl) { data, _, error ->
                     if (error != null || data == null) return@dataTaskWithURL
                     scope.launch {
                         applyNowPlayingArtwork(data, generation, media.id, requestedUri)
@@ -860,6 +881,15 @@ class IosAVPlayer(
         /** How long after the poll followed a stop its cause (an interruption, a failure) may arrive. */
         val SYSTEM_PAUSE_MATCH_WINDOW = 1_500.milliseconds
     }
+}
+
+/** Only local storage's own same-song sidecar is a legitimate file artwork source. */
+internal fun trustedIosArtworkPath(uri: String, songId: Long, directory: String): String? {
+    val url = NSURL.URLWithString(uri) ?: return null
+    if (!url.fileURL || !url.host.isNullOrEmpty()) return null
+    val path = url.path ?: return null
+    val name = path.substringAfterLast('/')
+    return path.takeIf { it == "$directory/$name" && isLocalArtworkSidecarFileName(songId, name) }
 }
 
 internal sealed interface IosPlaybackEndTransition<out T> {

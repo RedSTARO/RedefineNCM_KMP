@@ -35,18 +35,37 @@ class ProviderServerSetting(
     fun normalize(raw: String): String = normalizeServerAddress(raw.trim().ifEmpty { default })
 }
 
-/** Shared by both address editors and backup import; reject invalid input before any write. */
-internal fun normalizeServerAddress(raw: String): String {
+/** Shared by editors, backups and transport. Only export may strip legacy URL user-info. */
+internal fun normalizeServerAddress(raw: String, stripLegacyUserInfo: Boolean = false): String {
     val address = raw.trim()
-    val hasProtocol = address.startsWith("http://", ignoreCase = true) || address.startsWith("https://", ignoreCase = true)
-    // Ktor accepts "https://" and supplies localhost; a settings field must not invent a host.
-    val authority = address.substringAfter("://", "").substringBefore('/').substringBefore('?').substringBefore('#')
-    val hasHost = authority.substringAfterLast('@').substringBefore(':').isNotBlank()
-    val url = if (hasProtocol && hasHost && address.none(Char::isWhitespace)) runCatching { Url(address) }.getOrNull() else null
+    val scheme = address.substringBefore("://").lowercase()
+    val authority = address.substringAfter("://", "").substringBefore('/')
+    val hostAndPort = authority.substringAfterLast('@')
+    // Do not allow a parser to invent a host or disagree with the browser/engine about authority.
+    val valid = scheme in setOf("http", "https") && serverAuthority.matches(hostAndPort) &&
+        address.none { it.isWhitespace() || it.isISOControl() || it in "\\?#" } &&
+        (stripLegacyUserInfo || '@' !in authority) &&
+        hostAndPort.substringAfterLast(':', "").let { port ->
+            ']' in port || port.isEmpty() || ((port.toIntOrNull() ?: 0) in 1..65535)
+        }
+    val url = if (valid) runCatching { Url(address) }.getOrNull() else null
     require(url != null && url.host.isNotBlank() && url.port in 1..65535 &&
-        url.parameters.isEmpty() && url.fragment.isEmpty()) { strings.serverAddressInvalid }
-    return URLBuilder(url).apply { encodedPath = encodedPath.trimEnd('/') + "/" }.buildString()
+        (stripLegacyUserInfo || (url.user == null && url.password == null))) { strings.serverAddressInvalid }
+    return URLBuilder(url).apply {
+        user = null
+        password = null
+        encodedPath = encodedPath.trimEnd('/') + "/"
+    }.buildString()
 }
+
+private val serverAuthority = Regex("(?:[a-zA-Z0-9._-]+|\\[[a-fA-F0-9:.]+])(?::[0-9]+)?")
+
+internal data class ServerOrigin(val scheme: String, val host: String, val port: Int)
+
+internal fun Url.serverOrigin(): ServerOrigin = ServerOrigin(protocol.name, host.lowercase(), port)
+
+internal fun serverOrigin(raw: String): ServerOrigin? =
+    runCatching { Url(normalizeServerAddress(raw)).serverOrigin() }.getOrNull()
 
 /** The outcome of [ProviderServerSetting.check]. */
 data class ServerCheckResult(val reachable: Boolean, val message: String)

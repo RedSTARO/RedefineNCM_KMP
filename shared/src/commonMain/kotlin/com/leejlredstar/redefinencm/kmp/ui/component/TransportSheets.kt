@@ -3,11 +3,8 @@ package com.leejlredstar.redefinencm.kmp.ui.component
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,6 +15,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -33,20 +33,35 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.dismiss
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.leejlredstar.redefinencm.kmp.AppNavigationRequests
 import com.leejlredstar.amll.compose.rememberReducedMotionEnabled
 import com.leejlredstar.redefinencm.kmp.data.api.dto.CommentMusicComments
 import com.leejlredstar.redefinencm.kmp.getPlatform
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.i18n.text
 import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestoreState
+import com.leejlredstar.redefinencm.kmp.ui.icon.AppIcons
 import com.leejlredstar.redefinencm.kmp.ui.theme.ContentAccentPalette
-import com.leejlredstar.redefinencm.kmp.util.BackHandler
 import com.leejlredstar.redefinencm.kmp.viewmodel.NowPlayingViewModel
 
 /**
@@ -79,6 +94,10 @@ internal class TransportSheetsState {
     fun dismiss() {
         active = Sheet.None
         commentsRequestedFor = null
+    }
+
+    fun dismissIfUnavailable(available: Boolean) {
+        if (!available) dismiss()
     }
 
     companion object {
@@ -138,17 +157,13 @@ internal fun TransportSheets(
     // room to spare shows a panel; a drag-handled sheet rising from the bottom is a phone idiom.
     val sidePanels = remember { getPlatform().isDesktop }
     if (sidePanels) {
+        if (!state.anyOpen) return
         val comments = rememberComments(nowPlaying, viewModel)
-        // Closing clears both flags in one frame; the panel that was open has to stay drawn
-        // while it slides away, or it leaves as an empty sheet.
-        val lastPanel = remember { LastSidePanel() }
-        if (state.anyOpen) lastPanel.queue = state.showQueue
-        val showingQueue = lastPanel.queue
         TransportSidePanel(
-            visible = state.anyOpen,
+            title = if (state.showQueue) strings.queue else strings.comments,
             onDismiss = state::dismiss,
         ) {
-            if (showingQueue) {
+            if (state.showQueue) {
                 QueuePanelContent(
                     playlist = nowPlaying.playList,
                     currentIndex = nowPlaying.currentIndex,
@@ -209,61 +224,80 @@ internal fun TransportSheets(
     }
 }
 
-/**
- * A panel sliding in from the end edge over a scrim; tapping the scrim or going back closes it.
- * The desktop's home for the queue and the comments.
- */
+/** A focusable Compose dialog layer, with its content attached to the end edge. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun TransportSidePanel(
-    visible: Boolean,
+internal fun TransportSidePanel(
+    title: String,
     onDismiss: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    BackHandler(enabled = visible, onBack = onDismiss)
     val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
     val reducedMotion = rememberReducedMotionEnabled()
     val colors = MaterialTheme.colorScheme
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val panelWidth = minOf(maxWidth, SidePanelWidth)
-        AnimatedVisibility(
-            visible = visible,
-            enter = if (reducedMotion) EnterTransition.None else fadeIn(),
-            exit = if (reducedMotion) ExitTransition.None else fadeOut(),
-        ) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(colors.scrim.copy(alpha = 0.32f))
-                    .pointerInput(Unit) { detectTapGestures { onDismiss() } },
-            )
-        }
-        AnimatedVisibility(
-            visible = visible,
-            enter = if (reducedMotion) EnterTransition.None else slideInHorizontally { it * direction },
-            exit = if (reducedMotion) ExitTransition.None else slideOutHorizontally { it * direction },
-            modifier = Modifier.align(Alignment.CenterEnd),
-        ) {
-            Surface(
-                color = colors.surfaceContainerLow,
-                contentColor = colors.onSurface,
-                shape = RoundedCornerShape(topStart = 28.dp, bottomStart = 28.dp),
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .width(panelWidth)
-                    .semantics {
-                        dismiss(label = strings.close) {
+    val slide = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+    val closeLabel = strings.close
+    Dialog(
+        onDismissRequest = onDismiss,
+        // This desktop sheet handles Escape on its own focus layer; don't also let Dialog
+        // translate it into a second dismiss request through its platform back handler.
+        properties = DialogProperties(dismissOnBackPress = false, usePlatformDefaultWidth = false),
+    ) {
+        val closeFocus = remember { FocusRequester() }
+        val enter = remember { MutableTransitionState(false).apply { targetState = true } }
+        BoxWithConstraints(Modifier.fillMaxSize().onPreviewKeyEvent { event ->
+            // Consume both phases; dismiss on release so repeat cannot dismiss the next layer.
+            if (event.key == Key.Escape) {
+                if (event.type == KeyEventType.KeyUp) onDismiss()
+                true
+            // Search deliberately leaves this modal. Other window shortcuts must not leak through.
+            } else if (event.key == Key.F && !event.isShiftPressed && (event.isCtrlPressed || event.isMetaPressed)) {
+                if (event.type == KeyEventType.KeyDown) {
+                    onDismiss()
+                    AppNavigationRequests.openSearch()
+                }
+                true
+            } else {
+                false
+            }
+        }) {
+            val panelWidth = minOf(maxWidth, SidePanelWidth)
+            Box(Modifier.fillMaxSize().pointerInput(onDismiss) { detectTapGestures { onDismiss() } })
+            AnimatedVisibility(
+                visibleState = enter,
+                enter = if (reducedMotion) EnterTransition.None else slideInHorizontally(slide) { it * direction },
+                exit = ExitTransition.None,
+                modifier = Modifier.align(Alignment.CenterEnd),
+            ) {
+                Surface(
+                    color = colors.surfaceContainerLow,
+                    contentColor = colors.onSurface,
+                    shape = RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp),
+                    modifier = Modifier.fillMaxHeight().width(panelWidth).semantics {
+                        paneTitle = title
+                        dismiss(label = closeLabel) {
                             onDismiss()
                             true
                         }
                     },
-            ) {
-                Column(Modifier.fillMaxSize().padding(top = 16.dp), content = content)
+                ) {
+                    Column(Modifier.fillMaxSize()) {
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.align(Alignment.End).padding(end = 16.dp).focusRequester(closeFocus),
+                        ) {
+                            Icon(AppIcons.Clear, contentDescription = closeLabel)
+                        }
+                        content()
+                    }
+                }
+                LaunchedEffect(closeFocus) { closeFocus.requestFocus() }
             }
         }
     }
 }
 
-private val SidePanelWidth = 440.dp
+private val SidePanelWidth = 400.dp
 
 /** The queue edits a transport surface offers, going to the player through the view model. */
 @Composable
@@ -306,9 +340,4 @@ internal fun rememberComments(
         onLoadMore = viewModel::loadMoreComments,
     )
     return comments to paging
-}
-
-/** Which side panel was open last; a plain holder written while composing, not state. */
-private class LastSidePanel {
-    var queue: Boolean = true
 }

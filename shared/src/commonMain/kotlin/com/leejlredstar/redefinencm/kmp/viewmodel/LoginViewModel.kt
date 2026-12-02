@@ -3,14 +3,16 @@ package com.leejlredstar.redefinencm.kmp.viewmodel
 import androidx.lifecycle.ViewModel
 import com.leejlredstar.redefinencm.kmp.data.auth.CredentialStore
 import com.leejlredstar.redefinencm.kmp.data.auth.LoginHost
+import com.leejlredstar.redefinencm.kmp.data.auth.LoginAttempt
+import com.leejlredstar.redefinencm.kmp.data.auth.LoginAttempts
+import com.leejlredstar.redefinencm.kmp.data.auth.SettingsCredentialSlot
 import com.leejlredstar.redefinencm.kmp.data.auth.LoginMethod
 import com.leejlredstar.redefinencm.kmp.data.auth.LoginMethodRegistry
 import com.leejlredstar.redefinencm.kmp.data.auth.ProviderLoginDescriptor
 import com.leejlredstar.redefinencm.kmp.data.auth.ProviderLoginDescriptorRegistry
 import com.leejlredstar.redefinencm.kmp.data.provider.MusicProviderId
 import com.leejlredstar.redefinencm.kmp.i18n.UiText
-import com.leejlredstar.redefinencm.kmp.i18n.strings
-import com.leejlredstar.redefinencm.kmp.i18n.uiText
+import kotlinx.coroutines.CancellationException
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import com.leejlredstar.redefinencm.kmp.util.getStringAsync
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +40,7 @@ class LoginViewModel(
 ) : ViewModel(), LoginHost {
     override val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val slot = credentials.require(provider)
+    private var pendingServerWrite = false
 
     val descriptor: ProviderLoginDescriptor = descriptors.require(provider)
     val methods: List<LoginMethod> = registry.forProvider(provider)
@@ -51,6 +54,7 @@ class LoginViewModel(
     /** Set once a method has signed in; the page closes on it. */
     private val _finished = MutableStateFlow(false)
     val finished: StateFlow<Boolean> = _finished.asStateFlow()
+    override val attempts = LoginAttempts { _finished.value = false }
 
     private val _server = MutableStateFlow("")
     val server: StateFlow<String> = _server.asStateFlow()
@@ -69,11 +73,21 @@ class LoginViewModel(
         }
     }
 
-    override suspend fun persist(credential: String): Result<Unit> =
-        slot.write(credential)
+    override suspend fun captureCommitGuard(): (() -> Boolean)? {
+        if (pendingServerWrite) return null
+        return if (slot is SettingsCredentialSlot) slot.captureLoginGuard(descriptor.server, descriptor.enabledSetting) else { { true } }
+    }
 
-    override fun onSignedIn() {
-        _finished.value = true
+    override suspend fun persist(credential: String, allowed: () -> Boolean): Result<Boolean> =
+        slot.writeIf(credential) { !pendingServerWrite && allowed() }
+
+    override fun onSignedIn(attempt: LoginAttempt) {
+        if (attempt.isCurrent) _finished.value = true
+    }
+
+    fun invalidateAttempts() {
+        attempts.invalidate()
+        _finished.value = false
     }
 
     /**
@@ -86,27 +100,25 @@ class LoginViewModel(
             _serverMessage.value = ServerNotice(UiText { it.serverAddressInvalid }, isError = true)
             return
         }
+        val settingsSlot = slot as? SettingsCredentialSlot ?: return
+        if (pendingServerWrite) return
+        invalidateAttempts()
+        pendingServerWrite = true
         scope.launch {
-            settings.awaitLoaded()
-            val previous = settings.getString(setting.key, setting.default)
             try {
-                settings.setString(setting.key, value)
-                settings.flush()
+                settingsSlot.saveServer(setting.key, setting.default, value).getOrThrow()
                 _server.value = value
                 _serverMessage.value = ServerNotice(
                     UiText { it.serverSavedAppliesWhen(setting.appliesWhen) },
                     isError = false,
                 )
-            } catch (failure: Exception) {
-                runCatching {
-                    settings.setString(setting.key, previous)
-                    settings.flush()
-                }
-                _server.value = settings.getString(setting.key, previous)
-                _serverMessage.value = ServerNotice(
-                    failure.message?.let(::uiText) ?: UiText { it.settingSaveFailed },
-                    isError = true,
-                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                _server.value = settings.getString(setting.key, setting.default)
+                _serverMessage.value = ServerNotice(UiText { it.settingSaveFailed }, isError = true)
+            } finally {
+                pendingServerWrite = false
             }
         }
     }
@@ -118,6 +130,7 @@ class LoginViewModel(
     }
 
     public override fun onCleared() {
+        invalidateAttempts()
         scope.cancel()
     }
 }

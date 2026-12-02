@@ -15,16 +15,18 @@ internal const val DEFAULT_SETTINGS_NODE = "com.leejlredstar.redefinencm.kmp"
  * that alone was a measurable share of the app's garbage while a lyric page animated. This is
  * the only writer of the node while the app runs, so the copy cannot go stale.
  */
-actual class PlatformSettings(nodeName: String = DEFAULT_SETTINGS_NODE) {
-    private val prefs = Preferences.userRoot().node(nodeName)
+actual class PlatformSettings internal constructor(private val prefs: Preferences) {
+    constructor(nodeName: String = DEFAULT_SETTINGS_NODE) : this(Preferences.userRoot().node(nodeName))
     private val cache = ConcurrentHashMap<String, Any>()
+    private val writes = Any()
 
     actual suspend fun awaitLoaded() = Unit
 
     actual suspend fun flush() = Unit
 
     actual fun getString(key: String, default: String): String {
-        val stored = cache[key] ?: run {
+        val stored = cache[key] ?: synchronized(writes) {
+            cache[key]?.let { return@synchronized it }
             val fetched: Any = prefs.get(key, null) ?: Absent
             cache.putIfAbsent(key, fetched) ?: fetched
         }
@@ -56,16 +58,21 @@ actual class PlatformSettings(nodeName: String = DEFAULT_SETTINGS_NODE) {
         persistValue(key, value.toString())
     }
 
-    private fun persistValue(key: String, value: String) {
+    private fun persistValue(key: String, value: String): Unit = synchronized(writes) {
         val previous = prefs.get(key, null)
         try {
             prefs.put(key, value)
             prefs.flush()
             cache[key] = value
         } catch (error: Exception) {
-            if (previous == null) prefs.remove(key) else prefs.put(key, previous)
-            runCatching { prefs.flush() }
-            cache.remove(key)
+            try {
+                if (previous == null) prefs.remove(key) else prefs.put(key, previous)
+                prefs.flush()
+            } catch (rollbackFailure: Exception) {
+                if (rollbackFailure !== error) error.addSuppressed(rollbackFailure)
+            }
+            // Do not publish a failed write, even when the attempted rollback also failed.
+            cache[key] = previous ?: Absent
             throw error
         }
     }

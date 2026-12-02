@@ -48,8 +48,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
@@ -89,6 +91,7 @@ import com.leejlredstar.redefinencm.kmp.notification.DesktopLyricWindow
 import com.leejlredstar.redefinencm.kmp.notification.FloatingLyricData
 import com.leejlredstar.redefinencm.kmp.notification.LyricSurfaceAlignment
 import com.leejlredstar.redefinencm.kmp.player.PlatformPlayer
+import com.leejlredstar.redefinencm.kmp.player.runDesktopPackageProbe
 import com.leejlredstar.redefinencm.kmp.player.SYSTEM_DEFAULT_AUDIO_OUTPUT_ID
 import com.leejlredstar.redefinencm.kmp.smtc.DesktopMediaControls
 import com.leejlredstar.redefinencm.kmp.ui.component.DesktopDynamicCoverWindowLifecycle
@@ -114,7 +117,13 @@ import kotlin.system.exitProcess
 private var singleInstance: DesktopSingleInstance? = null
 
 @OptIn(ExperimentalComposeUiApi::class)
-fun main() {
+fun main(args: Array<String>) {
+    if (args.size == 2 && args[0] == "--verify-packaged-natives") {
+        runDesktopPackageProbe()
+        java.nio.file.Files.writeString(java.nio.file.Path.of(args[1]), "SQLite reopen and FFmpeg PCM OK\n",
+            java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)
+        return
+    }
     val dataDirectory = desktopDataDirectory()
     // A development run beside an installed app sets this; nothing else should.
     if (System.getProperty("redefinencm.allowMultipleInstances") != "true") {
@@ -399,6 +408,7 @@ private fun ApplicationScope.DesktopWindows(settings: PlatformSettings) {
         DesktopActivation.showWindowRequests.collect { showMainWindow() }
     }
 
+    val spacePress = remember { SpaceShortcutPress() }
     Window(
         onCloseRequest = closeMainWindow,
         visible = mainWindowVisible,
@@ -406,8 +416,16 @@ private fun ApplicationScope.DesktopWindows(settings: PlatformSettings) {
         title = "RedefineNCM",
         decoration = if (systemChrome) WindowDecoration.SystemDefault else WindowDecoration.Undecorated(),
         resizable = true,
-        onKeyEvent = { event -> handleDesktopShortcut(event, player) },
+        onPreviewKeyEvent = { event ->
+            if (event.key == Key.Spacebar) spacePress.preview(event.type)
+            false
+        },
+        onKeyEvent = { event -> handleDesktopShortcut(event, player, spacePress) },
     ) {
+        val windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
+        LaunchedEffect(windowInfo.isWindowFocused) {
+            if (!windowInfo.isWindowFocused) spacePress.reset()
+        }
         mainWindowHolder[0] = window
         LaunchedEffect(showWindowRequest) {
             if (showWindowRequest > 0) {
@@ -492,14 +510,17 @@ private fun ApplicationScope.DesktopWindows(settings: PlatformSettings) {
  * Keys that do something anywhere in the main window, when no control has used the key first:
  * a focused text field keeps its space and arrows.
  */
-private fun handleDesktopShortcut(event: KeyEvent, player: PlatformPlayer): Boolean {
-    if (event.type != KeyEventType.KeyDown) return false
-    val shortcut = appShortcutFor(
+private fun handleDesktopShortcut(event: KeyEvent, player: PlatformPlayer, spacePress: SpaceShortcutPress): Boolean {
+    val shortcut = if (event.isAltPressed) null else appShortcutFor(
         key = event.key,
         command = event.isCtrlPressed || event.isMetaPressed,
         shift = event.isShiftPressed,
-    ) ?: return false
-    return shortcut.perform(player)
+    )
+    if (event.key == Key.Spacebar) {
+        return spacePress.afterControls(event.type, shortcut == AppShortcut.PlayPause) &&
+            AppShortcut.PlayPause.perform(player)
+    }
+    return event.type == KeyEventType.KeyDown && shortcut?.perform(player) == true
 }
 
 /**
