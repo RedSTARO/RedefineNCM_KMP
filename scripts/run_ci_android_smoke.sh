@@ -5,7 +5,9 @@ set -euo pipefail
 apk=${1:?unsigned optimized x86_64 APK required}
 [[ -s $apk ]]
 image='system-images;android-36;default;x86_64'
-sdkmanager 'emulator' "$image" 'build-tools;35.0.0'
+# The hosted runner exports ANDROID_HOME, but not necessarily the command-line tools on PATH.
+export PATH="${ANDROID_HOME:?Android SDK root required}/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+sdkmanager --sdk_root="$ANDROID_HOME" 'emulator' "$image" 'build-tools;35.0.0'
 sudo chmod a+rw /dev/kvm
 scratch=$(mktemp -d)
 export ANDROID_AVD_HOME="$scratch/avd"

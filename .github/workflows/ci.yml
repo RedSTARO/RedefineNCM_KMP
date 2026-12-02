@@ -336,7 +336,7 @@ jobs:
           VERSION_CODE: ${{ needs.test.outputs.version_code }}
         run: |
           set -euo pipefail
-          sdkmanager 'build-tools;35.0.0'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" 'build-tools;35.0.0'
           for abi in arm64-v8a armeabi-v7a x86 x86_64; do
             bash scripts/verify_release_apk.sh "signed-apks/RedefineNCM_KMP-${APP_VERSION}-${abi}.apk" \
               "$abi" "$APP_VERSION" "$VERSION_CODE" "$ANDROID_HOME/build-tools/35.0.0"
