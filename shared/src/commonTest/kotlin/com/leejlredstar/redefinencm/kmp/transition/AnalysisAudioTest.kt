@@ -61,30 +61,47 @@ class AnalysisAudioTest {
         assertEquals(8, calls)
     }
 
-    @Test
-    fun seekErrorIsFoundByMatchingSamples() {
-        val rate = BeatModelFeatures.SAMPLE_RATE_HZ
-        var seed = 7L
-        val head = FloatArray(rate * 25) {
+    // Keep the decoder's full one-second probe and search window, but time each independent
+    // case separately: three full correlation searches in one browser test shared one deadline.
+    private val rate = BeatModelFeatures.SAMPLE_RATE_HZ
+
+    private class Noise(private var seed: Long) {
+        fun next(): Float {
             seed = (seed * 1103515245L + 12345L) % 2147483648L
-            ((seed / 2147483648.0) * 2 - 1).toFloat() * 0.3f
+            return ((seed / 2147483648.0) * 2 - 1).toFloat()
         }
-        // The probe really starts 26.1 ms before where the "decoder" claims.
+    }
+
+    private fun noiseHead(): FloatArray {
+        val noise = Noise(7L)
+        return FloatArray(rate * 25) { noise.next() * 0.3f }
+    }
+
+    @Test
+    fun detectsAnEarlySeekAtTheNativeSampleRate() {
+        val head = noiseHead()
         val trueStart = (20.2 * rate).toInt() - (0.0261 * rate).toInt()
         val probe = head.copyOfRange(trueStart, trueStart + rate)
-        val error = measureSeekErrorMs(head, probe, claimedStartMs = 20_200.0, sampleRate = rate)!!
-        assertTrue(abs(error - 26.1) < 0.1, "error $error")
-        // Silence cannot be placed.
-        assertNull(measureSeekErrorMs(head, FloatArray(rate), 20_200.0, rate))
-        // A steady tone, decoded with a little noise of its own, matches every period equally
-        // well and is refused.
+        val error = measureSeekErrorMs(head, probe, claimedStartMs = 20_200.0, sampleRate = rate)
+        assertTrue(error != null && abs(error - 26.1) < 0.1, "expected 26.1 ms, measured $error")
+    }
+
+    @Test
+    fun silenceCannotLocateASeek() {
+        assertNull(measureSeekErrorMs(noiseHead(), FloatArray(rate), 20_200.0, rate))
+    }
+
+    @Test
+    fun aNoisyPeriodicToneCannotLocateAUniqueSeek() {
         val tone = FloatArray(rate * 25) { (0.3 * sin(2 * PI * 441.0 * it / rate)).toFloat() }
-        var noiseSeed = 99L
-        val noisyProbe = FloatArray(rate) {
-            noiseSeed = (noiseSeed * 1103515245L + 12345L) % 2147483648L
-            tone[20 * rate + it] + ((noiseSeed / 2147483648.0) * 2 - 1).toFloat() * 1e-3f
-        }
-        assertNull(measureSeekErrorMs(tone, noisyProbe, 20_010.0, rate))
+        val noise = Noise(99L)
+        val probe = FloatArray(rate) { tone[20 * rate + it] + noise.next() * 1e-3f }
+        assertNull(measureSeekErrorMs(tone, probe, 20_010.0, rate))
+    }
+
+    @Test
+    fun reportsZeroForAnExactSeek() {
+        val head = noiseHead()
         assertEquals(0.0, measureSeekErrorMs(head, head.copyOfRange(20 * rate, 21 * rate), 20_000.0, rate))
     }
 }
