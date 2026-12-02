@@ -67,10 +67,9 @@ internal actual fun NativeDynamicCoverLayer(
         node.setReducedMotion(reducedMotion)
         node.setPlaying(play)
     }
-    val visible by node.visible.collectAsState()
-    ReportNativeDynamicCoverVisibility(visible, onVisibilityChanged)
-
     if (showBadge) {
+        val visible by node.visible.collectAsState()
+        ReportNativeDynamicCoverVisibility(visible, onVisibilityChanged)
         // HTML interop is suitable for the bounded wiki artwork slot. The node owns
         // its badge too, so the browser video and the source CSS tokens remain in
         // one stacking context.
@@ -87,6 +86,7 @@ internal actual fun NativeDynamicCoverLayer(
         }
     } else {
         val underlayReady by node.canvasUnderlayReady.collectAsState()
+        ReportNativeDynamicCoverVisibility(underlayReady, onVisibilityChanged)
         /*
          * Compose for Web places HtmlElementView above the whole Canvas, which would
          * cover lyrics during a full-screen background transition. Mount this one video

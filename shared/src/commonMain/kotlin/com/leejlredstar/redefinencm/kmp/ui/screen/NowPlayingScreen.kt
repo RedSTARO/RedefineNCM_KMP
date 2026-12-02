@@ -131,10 +131,15 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.sp
 import com.leejlredstar.amll.compose.nextAmllArtworkUriAfterFailure
 import com.leejlredstar.redefinencm.kmp.ui.adaptive.LocalWindowFold
+import com.leejlredstar.redefinencm.kmp.ui.amll.AmllArtworkBackdrop
+import com.leejlredstar.redefinencm.kmp.ui.amll.AmllBackdropFallback
 import com.leejlredstar.redefinencm.kmp.ui.amll.LandscapeNowPlayingLyrics
+import com.leejlredstar.redefinencm.kmp.ui.amll.amllBackdropColors
+import com.leejlredstar.redefinencm.kmp.ui.amll.rememberAmllBackdropColors
+import com.leejlredstar.redefinencm.kmp.ui.amll.rememberAmllBackdropSwatches
+import com.leejlredstar.redefinencm.kmp.ui.amll.rememberDisplayedAmllSwatches
 import com.leejlredstar.redefinencm.kmp.ui.theme.DarkColors
 import com.leejlredstar.redefinencm.kmp.ui.theme.buildContentAccentPalette
-import com.leejlredstar.redefinencm.kmp.util.CONTRASTING_ARTWORK_SWATCH
 import com.leejlredstar.redefinencm.kmp.getPlatform
 import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestoreState
 import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackFold
@@ -266,36 +271,46 @@ fun NowPlayingScreen(
             val deckMedia = localMedia?.takeIf { it.id == media?.id } ?: media
             val artworkUri = deckMedia?.artworkUri
             val fallback = deckMedia?.takeIf { it.artworkUri != media?.artworkUri }?.let { media?.artworkUri }
-            val deckAccent = if (artworkUri == media?.artworkUri) {
-                artworkAccent
-            } else {
-                rememberArtworkAccent(artworkUri, accent, onAccentColor = onAccentColor)
-            }
-            val contrasting = rememberArtworkAccent(
-                requestKey = artworkUri,
-                fallback = deckAccent.color,
-                preferStyle = CONTRASTING_ARTWORK_SWATCH,
-            )
-            val backdrop = remember(deckAccent.color, contrasting.color) {
-                landscapeBackdropColors(deckAccent.color, contrasting.color)
-            }
-            val outgoingBackdrop = remember(blendKey) { backdrop }
-            val incomingContrast = rememberArtworkAccent(
-                requestKey = visual?.incoming?.artworkUri,
-                fallback = incomingAccent.color,
-                preferStyle = CONTRASTING_ARTWORK_SWATCH,
-            )
-            val incomingBackdrop = remember(incomingAccent.color, incomingContrast.color) {
-                landscapeBackdropColors(incomingAccent.color, incomingContrast.color)
-            }
-            val darkPalette = remember(deckAccent.color) { buildContentAccentPalette(deckAccent.color, DarkColors) }
+            val loadedSwatches = rememberAmllBackdropSwatches(artworkUri, fallback)
+            val swatches = rememberDisplayedAmllSwatches(loadedSwatches)
+            val backdrop = remember(swatches) { amllBackdropColors(swatches) }
+            val blend = visual?.takeUnless { reducedMotion }
+            val outgoingBackdrop = if (blend != null) {
+                // Freeze the outgoing source, including a local cover, when the metadata swaps.
+                val (outgoingUri, outgoingFallback) = remember(blend) {
+                    if (blend.outgoing.id == deckMedia?.id) artworkUri to fallback
+                    else blend.outgoing.artworkUri to null
+                }
+                val outgoingSwatches = if (outgoingUri == artworkUri && outgoingFallback == fallback) {
+                    loadedSwatches
+                } else {
+                    rememberAmllBackdropSwatches(outgoingUri, outgoingFallback)
+                }
+                rememberAmllBackdropColors(outgoingSwatches)
+            } else null
+            val incomingBackdrop = if (blend != null) {
+                val incomingSwatches = if (blend.incoming.artworkUri == artworkUri) loadedSwatches
+                else rememberAmllBackdropSwatches(blend.incoming.artworkUri)
+                // Do not blend towards a default gray while the next cover hasn't loaded yet.
+                rememberAmllBackdropColors(incomingSwatches?.takeIf { it.isNotEmpty() })
+            } else null
+            val deckAccent = swatches.firstOrNull() ?: AmllBackdropFallback
+            val darkPalette = remember(deckAccent) { buildContentAccentPalette(deckAccent, DarkColors) }
             var previousVolume by rememberSaveable { mutableStateOf(1f) }
             val changeVolume: (Float) -> Unit = { volume ->
                 if (volume <= 0.001f && outputVolume > 0.001f) previousVolume = outputVolume
                 player.setVolume(volume)
             }
             // Background covers the window; only the deck and lyric column take the safe insets.
-            Box(Modifier.matchParentSize().landscapeBackdrop(backdrop, outgoingBackdrop, incomingBackdrop, visual))
+            AmllArtworkBackdrop(
+                colors = backdrop,
+                animate = isActive && nowPlaying.isPlaying && swatches.isNotEmpty(),
+                reducedMotion = reducedMotion,
+                modifier = Modifier.matchParentSize(),
+                outgoing = outgoingBackdrop,
+                incoming = incomingBackdrop,
+                transition = blend,
+            )
             Box(Modifier.inPlaybackPane(safePane)) {
                 LandscapeNowPlayingLayout(
                     panes = landscape,
@@ -310,14 +325,8 @@ fun NowPlayingScreen(
                             visual = visual,
                             palette = darkPalette,
                             reducedMotion = reducedMotion,
-                            onArtworkLoaded = { image ->
-                                deckAccent.extract(image)
-                                contrasting.extract(image)
-                            },
-                            onIncomingArtworkLoaded = { image ->
-                                incomingAccent.extract(image)
-                                incomingContrast.extract(image)
-                            },
+                            onArtworkLoaded = extractAccent,
+                            onIncomingArtworkLoaded = incomingAccent.extract,
                             onOpenLyrics = onOpenLyrics,
                             modifier = modifier.reflowScale(reflow, start = 0.92f),
                             landscape = true,

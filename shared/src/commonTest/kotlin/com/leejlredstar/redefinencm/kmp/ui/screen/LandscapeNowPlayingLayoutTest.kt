@@ -1,13 +1,11 @@
 package com.leejlredstar.redefinencm.kmp.ui.screen
 
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import com.leejlredstar.redefinencm.kmp.ui.adaptive.WindowFold
 import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackFold
-import com.leejlredstar.redefinencm.kmp.ui.theme.contrastRatio
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -65,16 +63,5 @@ class LandscapeNowPlayingLayoutTest {
         assertEquals(361, landscapeCoverSize(361, 625, 212, 24))
         assertEquals(132, landscapeCoverSize(240, 292, 152, 8))
         assertEquals(0, landscapeCoverSize(240, 152, 146, 8))
-    }
-
-    @Test
-    fun whiteControlsRemainLegibleEvenWithVeryBrightArtwork() {
-        val colors = listOf(Color.White, Color.Red, Color.Green, Color.Blue, Color.Yellow, Color.Black)
-        for (first in colors) for (second in colors) {
-            val backdrop = landscapeBackdropColors(first, second)
-            for (fill in listOf(backdrop.base, backdrop.top, backdrop.lowerLeft, backdrop.upperRight)) {
-                assertTrue(contrastRatio(Color.White.copy(alpha = 0.78f), fill) >= 4.5f)
-            }
-        }
     }
 }

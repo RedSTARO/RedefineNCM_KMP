@@ -26,3 +26,13 @@ actual fun themeColorFromCoilImage(image: Image, preferStyle: Int): Long? {
         null
     }
 }
+
+internal actual fun artworkBackdropSwatches(image: Image): List<Long> = try {
+    val bitmap = (image as? BitmapImage)?.bitmap
+    if (bitmap == null) emptyList() else {
+        val primary = rgb555ThemeColor(bitmap.width, bitmap.height, preferStyle = 1, bitmap::getColor)
+        artworkBackdropSwatches(primary, bitmap.width, bitmap.height, bitmap::getColor)
+    }
+} catch (_: Throwable) {
+    emptyList()
+}

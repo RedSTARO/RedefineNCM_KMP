@@ -35,11 +35,28 @@ class Rgb555PaletteQuantizerTest {
         val plum = 0xFF732952L
         val indigo = 0xFF3848A0L
         val pixels = IntArray(64) { if (it < 56) plum.toInt() else indigo.toInt() }
-        assertEquals(indigo, contrastingArtworkSwatch(64, 1, plum) { x, _ -> pixels[x] })
-        assertNull(contrastingArtworkSwatch(64, 1, plum) { x, _ ->
+        assertEquals(listOf(plum, indigo), artworkBackdropSwatches(plum, 64, 1) { x, _ -> pixels[x] })
+        assertEquals(listOf(plum), artworkBackdropSwatches(plum, 64, 1) { x, _ ->
             if (x == 0) indigo.toInt() else plum.toInt()
         })
-        assertNull(contrastingArtworkSwatch(64, 1, plum) { _, _ -> 0x008080FF })
+        assertEquals(emptyList(), artworkBackdropSwatches(plum, 64, 1) { _, _ -> 0x008080FF })
+    }
+
+    @Test
+    fun backdropUsesUpToFivePopulatedHueFamilies() {
+        val hues = listOf(0xFFC83868L, 0xFFC87828L, 0xFFA0A028L, 0xFF389840L, 0xFF3098A0L, 0xFF4850B8L)
+        val pixels = IntArray(60) { hues[it / 10].toInt() }
+        val swatches = artworkBackdropSwatches(hues.first(), pixels.size, 1) { x, _ -> pixels[x] }
+        assertEquals(5, swatches.size)
+        assertEquals(hues.first(), swatches.first())
+        assertEquals(swatches, swatches.distinct())
+        assertEquals(emptyList(), swatches - hues.toSet())
+    }
+
+    @Test
+    fun monochromeArtDoesNotInventExtraHues() {
+        val grey = 0xFF808080L
+        assertEquals(listOf(grey), artworkBackdropSwatches(grey, 64, 1) { _, _ -> grey.toInt() })
     }
 
     @Test

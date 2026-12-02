@@ -30,7 +30,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -38,13 +37,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.contentDescription
@@ -59,15 +55,12 @@ import androidx.compose.ui.unit.sp
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.ui.component.ExpressiveLayout
 import com.leejlredstar.redefinencm.kmp.ui.component.NowPlayingUiState
-import com.leejlredstar.redefinencm.kmp.ui.component.TransitionVisual
 import com.leejlredstar.redefinencm.kmp.ui.component.formatOutputVolumePercent
 import com.leejlredstar.redefinencm.kmp.ui.component.formatPlaybackClock
 import com.leejlredstar.redefinencm.kmp.ui.component.inPlaybackPane
 import com.leejlredstar.redefinencm.kmp.ui.component.rememberSeekDragState
 import com.leejlredstar.redefinencm.kmp.ui.icon.AppIcons
 import com.leejlredstar.redefinencm.kmp.ui.icon.LandscapePlayerIcons
-import com.leejlredstar.redefinencm.kmp.ui.theme.toColor
-import com.leejlredstar.redefinencm.kmp.ui.theme.toOklch
 
 private val PlayerWhite = Color.White
 private val SecondaryWhite = Color.White.copy(alpha = 0.78f)
@@ -408,53 +401,4 @@ private fun LandscapeSlider(
             }
         },
     )
-}
-
-@Immutable
-internal data class LandscapeBackdropColors(val base: Color, val top: Color, val lowerLeft: Color, val upperRight: Color)
-
-internal fun landscapeBackdropColors(accent: Color, secondary: Color): LandscapeBackdropColors {
-    val (cool, warm) = if (accent.blue - accent.red >= secondary.blue - secondary.red) {
-        accent.toOklch() to secondary.toOklch()
-    } else {
-        secondary.toOklch() to accent.toOklch()
-    }
-    // Cool under the lyrics, warmer around the cover and the title. Match the lightness of
-    // the reference, not the lightness of the image itself, so white controls stay legible.
-    val north = cool.copy(lightness = 0.415f, chroma = minOf(cool.chroma, 0.16f)).toColor()
-    val rose = warm.copy(lightness = 0.36f, chroma = minOf(warm.chroma, 0.145f)).toColor()
-    return LandscapeBackdropColors(
-        base = cool.copy(lightness = 0.335f, chroma = minOf(cool.chroma, 0.115f)).toColor(),
-        top = north,
-        lowerLeft = rose,
-        upperRight = lerp(north, rose, 0.78f),
-    )
-}
-
-internal fun Modifier.landscapeBackdrop(
-    current: LandscapeBackdropColors,
-    outgoing: LandscapeBackdropColors,
-    incoming: LandscapeBackdropColors,
-    visual: TransitionVisual?,
-): Modifier = drawWithCache {
-    val weight = visual?.weight
-    fun shade(select: (LandscapeBackdropColors) -> Color) =
-        if (weight == null) select(current) else lerp(select(outgoing), select(incoming), weight)
-    val base = shade { it.base }
-    fun wash(color: Color, x: Float, y: Float, radius: Float): Brush = Brush.radialGradient(
-        0f to color,
-        0.42f to color.copy(alpha = 0.76f),
-        1f to color.copy(alpha = 0f),
-        center = Offset(size.width * x, size.height * y),
-        radius = (size.width * radius).coerceAtLeast(1f),
-    )
-    val blue = wash(shade { it.top }, 0.06f, 0f, 0.78f)
-    val rose = wash(shade { it.lowerLeft }, 0.13f, 0.83f, 0.71f)
-    val purple = wash(shade { it.upperRight }, 0.94f, 0.15f, 0.74f)
-    onDrawBehind {
-        drawRect(base)
-        drawRect(blue)
-        drawRect(rose)
-        drawRect(purple)
-    }
 }

@@ -962,8 +962,13 @@ Desktop rail's now-playing action, and OS/deep-link now-playing requests open
 `PushedDest.NowPlaying` → `ui/screen/NowPlayingScreen.kt`. Portrait and constrained windows
 keep the expressive artwork, wavy seek track and floating toolbar. Wide landscape uses an
 edge-to-edge artwork palette, a permanent transport deck on the left and the existing AMLL
-viewport on the right. The inline pane and the dedicated lyric page share the renderer and the
-same media-scoped lyric and playback inputs. The inline pane does not request lyrics separately.
+viewport on the right. The inline pane and the dedicated lyric page share the renderer, the
+same media-scoped lyric and playback inputs, and the landscape-derived artwork backdrop. It
+uses up to five distinct cover colors, held to dark tones for white lyrics, and drifts gently
+while playback is active and the route is visible. With reduced motion the gradient stays
+still and palette changes snap. The dedicated lyric route keeps opted-in video covers above
+this palette once a frame is available; the inline pane does not start a second video or
+request lyrics separately.
 The lyrics shortcut pushes `PushedDest.FullLyric` → `AmllPlayerScreen` → `NativeAmllScreen`.
 Back returns from lyrics to Now Playing and from Now Playing to the app. Both are `focusOrPush` destinations that hide
 the mini player, rise over the tabs and cross-fade between each other (`isPlayerSurface` in

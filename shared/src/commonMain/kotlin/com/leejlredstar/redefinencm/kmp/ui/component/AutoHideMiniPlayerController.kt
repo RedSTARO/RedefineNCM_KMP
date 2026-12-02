@@ -105,7 +105,6 @@ import com.leejlredstar.redefinencm.kmp.player.MediaInfo
 import com.leejlredstar.redefinencm.kmp.player.PlatformPlayer
 import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestoreState
 import com.leejlredstar.redefinencm.kmp.ui.icon.AppIcons
-import com.leejlredstar.redefinencm.kmp.ui.theme.ArtworkAccent
 import com.leejlredstar.redefinencm.kmp.ui.theme.ContentAccentPalette
 import com.leejlredstar.redefinencm.kmp.ui.theme.rememberArtworkAccent
 import com.leejlredstar.redefinencm.kmp.viewmodel.LyricUiState
@@ -141,7 +140,7 @@ fun AutoHideMiniPlayerController(
     viewModel: NowPlayingViewModel = koinInject(),
     player: PlatformPlayer = koinInject(),
     islandModifier: Modifier = Modifier,
-    lyricArtworkAccent: ArtworkAccent? = null,
+    lyricArtworkPalette: ContentAccentPalette? = null,
     routeActive: Boolean = true,
 ) {
     val nowPlaying = rememberNowPlayingUiState(player, viewModel)
@@ -186,13 +185,12 @@ fun AutoHideMiniPlayerController(
     val totalDuration = nowPlaying.totalDuration
     val progress = nowPlaying.progress
 
-    val artworkAccent = lyricArtworkAccent ?: rememberArtworkAccent(
+    val artworkAccent = if (lyricArtworkPalette == null) rememberArtworkAccent(
         requestKey = media?.artworkUri,
         animationSpec = MaterialTheme.motionScheme.slowEffectsSpec(),
         label = "fullLyricControlAccent",
-    )
-    val accentPalette = artworkAccent.palette
-    val extractAccent = artworkAccent.extract
+    ) else null
+    val accentPalette = lyricArtworkPalette ?: checkNotNull(artworkAccent).palette
 
     fun setExpanded(expanded: Boolean) {
         onExpandedChanged(expanded)
@@ -301,7 +299,7 @@ fun AutoHideMiniPlayerController(
                     compact = adaptive,
                     seekInteractionSource = seekInteractionSource,
                     modifier = if (android) Modifier.verticalScroll(controlsScroll) else Modifier,
-                    onArtworkLoaded = if (lyricArtworkAccent == null) extractAccent else { _ -> },
+                    onArtworkLoaded = artworkAccent?.extract ?: {},
                     onReveal = ::reveal,
                     onCollapse = ::collapse,
                     onSeek = { targetPosition ->

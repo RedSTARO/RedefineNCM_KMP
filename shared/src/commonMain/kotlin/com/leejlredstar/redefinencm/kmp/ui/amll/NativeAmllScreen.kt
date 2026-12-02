@@ -9,7 +9,8 @@
  */
 package com.leejlredstar.redefinencm.kmp.ui.amll
 
-import androidx.compose.foundation.background
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -52,7 +53,6 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
-import com.leejlredstar.amll.compose.AmllBackground
 import com.leejlredstar.amll.compose.AmllLyricVisualParameters
 import com.leejlredstar.amll.compose.calculateAmllLyricVisualParameters
 import com.leejlredstar.amll.compose.rememberReducedMotionEnabled
@@ -61,7 +61,6 @@ import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.lyric.LyricStateOverlay
 import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestoreState
 import com.leejlredstar.redefinencm.kmp.ui.component.AutoHideMiniPlayerController
-import com.leejlredstar.redefinencm.kmp.ui.component.NativeDynamicCoverLayer
 import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackFold
 import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackPaneArrangement
 import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackReflowTarget
@@ -78,7 +77,7 @@ import com.leejlredstar.redefinencm.kmp.ui.component.rememberPlaybackReflow
 import com.leejlredstar.redefinencm.kmp.ui.icon.AppIcons
 import com.leejlredstar.redefinencm.kmp.ui.theme.DarkColors
 import com.leejlredstar.redefinencm.kmp.ui.theme.DeclareSystemBarBackground
-import com.leejlredstar.redefinencm.kmp.ui.theme.rememberArtworkAccent
+import com.leejlredstar.redefinencm.kmp.ui.theme.buildContentAccentPalette
 import com.leejlredstar.redefinencm.kmp.viewmodel.NowPlayingViewModel
 import org.koin.compose.koinInject
 
@@ -114,52 +113,42 @@ fun NativeAmllScreen(
     val reducedMotion = rememberReducedMotionEnabled()
     val platform = remember { getPlatform() }
 
+    val isPlaying by viewModel.isPlaying.collectAsState()
     val primaryArtworkUri = metadata?.artworkUri
-    val fallbackArtworkUri = remoteArtworkUri
-        .takeIf { localArtworkActive && it.isNotBlank() && it != primaryArtworkUri }
-    val dynamicCoverUrl = dynamicCoverState
-        .urlFor(metadata?.id)
-        .takeUnless { localArtworkActive }
-    // Keep the island's dark artwork palette, even when the compact controls hide their cover.
-    val artworkAccent = rememberArtworkAccent(
-        requestKey = primaryArtworkUri to fallbackArtworkUri,
-        fallback = DarkColors.primaryContainer,
-        scheme = DarkColors,
-        animationSpec = MaterialTheme.motionScheme.slowEffectsSpec(),
+    val fallbackArtworkUri = remoteArtworkUri.takeIf { localArtworkActive }
+    val swatches = rememberDisplayedAmllSwatches(rememberAmllBackdropSwatches(primaryArtworkUri, fallbackArtworkUri))
+    val backdrop = remember(swatches) { amllBackdropColors(swatches) }
+    val accent by animateColorAsState(
+        targetValue = swatches.firstOrNull() ?: AmllBackdropFallback,
+        animationSpec = if (reducedMotion) snap() else MaterialTheme.motionScheme.slowEffectsSpec(),
         label = "fullLyricArtworkAccent",
     )
-    // Near-black under the bars whatever the theme: light icons.
+    val palette = remember(accent) { buildContentAccentPalette(accent, DarkColors) }
+    val dynamicCoverUrl = dynamicCoverState.urlFor(metadata?.id).takeUnless { localArtworkActive }
+    // The backdrop stays dark under the bars whatever the app theme.
     DeclareSystemBarBackground(dark = true)
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF0A0A0A))
             .semantics { contentDescription = strings.nowPlayingLyrics },
     ) {
         val windowWidth = maxWidth
         val windowHeight = maxHeight
-        AmllBackground(
-            artworkUri = primaryArtworkUri,
-            fallbackArtworkUri = fallbackArtworkUri,
-            dynamicCoverUrl = dynamicCoverUrl,
-            // Nothing opens over this page (the song's details are on Now Playing), so
-            // nothing pauses it.
-            playDynamicCover = true,
+        AmllBackdropVideo(
+            mediaId = metadata?.id,
+            url = dynamicCoverUrl,
             androidPresentation = platform.isAndroid,
+            isActive = isActive,
             reducedMotion = reducedMotion,
-            onArtworkLoaded = artworkAccent.extract,
             modifier = Modifier.fillMaxSize(),
-            // `#dynamic-bg`. The renderer owns every filter around it; this supplies frames only.
-            dynamicCoverLayer = { url, play, layerReducedMotion, layerModifier ->
-                NativeDynamicCoverLayer(
-                    url = url,
-                    play = play,
-                    showBadge = false,
-                    reducedMotion = layerReducedMotion,
-                    modifier = layerModifier,
-                )
-            },
-        )
+        ) { modifier, videoReady ->
+            AmllArtworkBackdrop(
+                colors = backdrop,
+                animate = isActive && isPlaying && swatches.isNotEmpty() && !videoReady,
+                reducedMotion = reducedMotion,
+                modifier = modifier,
+            )
+        }
 
         // Keep pane selection and controls in the safe viewport. Only the lyric surface
         // can extend into the transparent status bar; it is still clipped to its own pane.
@@ -221,7 +210,7 @@ fun NativeAmllScreen(
                         key(metadata?.id) {
                             UntimedLyrics(
                                 lines = untimedLyricLines,
-                                palette = artworkAccent.palette,
+                                palette = palette,
                                 contentPadding = PaddingValues(
                                     start = if (shortLyrics) 20.dp else 32.dp,
                                     end = if (shortLyrics) 20.dp else 32.dp,
@@ -283,7 +272,7 @@ fun NativeAmllScreen(
                 Box(Modifier.inPlaybackPane(lyricPane)) {
                     AmllTopActions(
                         onBack = onBack,
-                        tint = artworkAccent.palette.onQuietContainer,
+                        tint = palette.onQuietContainer,
                         compact = shortLyrics,
                         modifier = Modifier.align(Alignment.TopStart)
                             .reflowPlacement(reflow, ReflowEntry.TowardEndFromStart),
@@ -304,7 +293,7 @@ fun NativeAmllScreen(
                         autoHideDelayMillis = AmllControllerAutoHideMillis,
                         reducedMotion = reducedMotion,
                         externalRevealRequest = controllerRevealRequest,
-                        lyricArtworkAccent = artworkAccent,
+                        lyricArtworkPalette = palette,
                         routeActive = isActive,
                     )
                 }

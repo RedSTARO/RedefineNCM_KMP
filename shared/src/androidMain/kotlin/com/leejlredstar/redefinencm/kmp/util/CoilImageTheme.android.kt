@@ -25,20 +25,7 @@ actual fun themeColorFromCoilImage(image: Image, preferStyle: Int): Long? {
         val (sampleBitmap, shouldRecycle) = createPaletteSample(sourceBitmap)
         try {
             val palette = Palette.from(sampleBitmap).generate()
-            val muted = palette.mutedSwatch?.rgb
-            val vibrant = palette.vibrantSwatch?.rgb
-            val dominant = palette.dominantSwatch?.rgb
-            val rgb = when (preferStyle) {
-                1, CONTRASTING_ARTWORK_SWATCH -> vibrant ?: muted ?: dominant
-                2 -> dominant ?: vibrant ?: muted
-                else -> muted ?: vibrant ?: dominant
-            }
-            val opaque = rgb?.let { 0xFF000000L or (it.toLong() and 0xFFFFFF) }
-            if (preferStyle == CONTRASTING_ARTWORK_SWATCH && opaque != null) {
-                contrastingArtworkSwatch(sampleBitmap.width, sampleBitmap.height, opaque, sampleBitmap::getPixel)
-            } else {
-                opaque
-            }
+            palette.themeColor(preferStyle)
         } finally {
             if (shouldRecycle && !sampleBitmap.isRecycled) sampleBitmap.recycle()
         }
@@ -47,6 +34,33 @@ actual fun themeColorFromCoilImage(image: Image, preferStyle: Int): Long? {
     }
     cachePaletteResult(sourceBitmap, preferStyle, extracted)
     return extracted
+}
+
+internal actual fun artworkBackdropSwatches(image: Image): List<Long> {
+    val bitmap = (image as? BitmapImage)?.bitmap ?: return emptyList()
+    return try {
+        val (sample, shouldRecycle) = createPaletteSample(bitmap)
+        try {
+            val primary = Palette.from(sample).generate().themeColor(preferStyle = 1)
+            artworkBackdropSwatches(primary, sample.width, sample.height, sample::getPixel)
+        } finally {
+            if (shouldRecycle && !sample.isRecycled) sample.recycle()
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun Palette.themeColor(preferStyle: Int): Long? {
+    val muted = mutedSwatch?.rgb
+    val vibrant = vibrantSwatch?.rgb
+    val dominant = dominantSwatch?.rgb
+    val rgb = when (preferStyle) {
+        1 -> vibrant ?: muted ?: dominant
+        2 -> dominant ?: vibrant ?: muted
+        else -> muted ?: vibrant ?: dominant
+    }
+    return rgb?.let { 0xFF000000L or (it.toLong() and 0xFFFFFF) }
 }
 
 private fun cachePaletteResult(bitmap: Bitmap, preferStyle: Int, color: Long?) {
