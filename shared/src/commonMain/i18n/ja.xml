@@ -134,7 +134,8 @@
     <string name="settings">設定</string>
 
     <!-- Expressive page headings and controls -->
-    <string name="discoveryHeadingSubtitle">聴きたい音楽を見つけよう</string>
+    <string name="homeSoundDiscovery">音楽を探す</string>
+    <string name="homeOpeningTracks">最初の曲</string>
     <string name="browseDailyPicks">おすすめを見る</string>
     <string name="searchHeadingSubtitle">曲名、アーティスト、アルバムで探す</string>
     <string name="searchResultsTitle">検索結果</string>
@@ -914,8 +915,8 @@
     <string name="accountAndPlaylistsLoading">アカウントとプレイリストを読み込んでいます…</string>
     <string name="signInToSeePlaylistsTitle">ログインしてプレイリストを表示</string>
     <string name="signInToSeePlaylistsMessage">NetEase Cloud Musicアカウントにログインすると、作成したプレイリストと保存したプレイリストがここに表示されます。</string>
-    <string name="signInToSeeRecommendationsTitle">ログインしておすすめを表示</string>
-    <string name="signInToSeeRecommendationsMessage">NetEase Cloud Musicアカウントにログインすると、おすすめプレイリストと毎日のおすすめがここに表示されます。ログインしなくても検索と再生はできます。</string>
+    <string name="signInToSeeRecommendationsTitle">あなたへのおすすめ</string>
+    <string name="signInToSeeRecommendationsMessage">NetEase Cloud Musicにログインすると、毎日のおすすめやプレイリストを楽しめます。検索と再生にはログインは不要です。</string>
     <string name="signInExpiredTitle">ログインの有効期限が切れました</string>
     <string name="signInExpiredMessage">NetEase Cloud Musicが保存済みのログイン情報を受け付けなくなりました。もう一度ログインしてください。</string>
     <string name="profileUnavailableTitle">プロフィールを表示できません</string>

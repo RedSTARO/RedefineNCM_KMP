@@ -13,7 +13,6 @@ import androidx.compose.ui.unit.dp
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.i18n.text
 import com.leejlredstar.redefinencm.kmp.player.PlatformPlayer
-import com.leejlredstar.redefinencm.kmp.player.PlaybackSource
 import com.leejlredstar.redefinencm.kmp.ui.component.ExpressiveLoadingState
 import com.leejlredstar.redefinencm.kmp.ui.component.ExpressiveStatePanel
 import com.leejlredstar.redefinencm.kmp.ui.component.ExpressiveStateTone
@@ -55,10 +54,7 @@ fun DailySongsScreen(
                         CatalogPrimaryButton(
                             label = strings.playAll,
                             icon = AppIcons.PlayArrow,
-                            onClick = {
-                                PlaybackSource.set(DailySource)
-                                player.setQueue(queue, 0)
-                            },
+                            onClick = { replaceQueueWithDailyRecommendations(player, queue) },
                         )
                     },
                 )

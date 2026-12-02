@@ -1,6 +1,5 @@
 package com.leejlredstar.redefinencm.kmp.ui.screen
 
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.dp
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -8,41 +7,52 @@ import kotlin.test.assertTrue
 
 class HomeGalleryTest {
     @Test
-    fun preferredWidthsLeaveRoomForPeeksAndStayBoundedOnWidePanes() {
-        for (style in HomeGalleryStyle.entries) {
-            assertEquals(70.dp, homeGalleryPreferredWidth(style, 70.dp))
-            val compact = 300.dp
-            val target = homeGalleryPreferredWidth(style, compact)
-            assertTrue(compact - target >= 56.dp + 8.dp)
+    fun phoneLeavesARecognizableNextSleeveAndRoomForTheCaptions() {
+        for (pane in listOf(264.dp, 288.dp, 328.dp, 358.dp, 398.dp)) {
+            val edge = homePlaylistCoverWidth(pane)
+            assertTrue(edge >= 160.dp, "Cover too small in $pane")
+            assertTrue(pane - edge - 8.dp >= 48.dp, "No next-cover preview in $pane")
         }
-        assertEquals(156.dp, homeGalleryPreferredWidth(HomeGalleryStyle.Track, 900.dp))
-        assertEquals(172.dp, homeGalleryPreferredWidth(HomeGalleryStyle.Playlist, 900.dp))
+        // A 390dp phone supplies 358dp after its two parent-owned gutters.
+        assertEquals(179.dp, homePlaylistCoverWidth(358.dp))
     }
 
     @Test
-    fun fullPlaylistCardsStayTallerThanWideAcrossPanes() {
-        for (pane in listOf(70.dp, 260.dp, 360.dp, 900.dp)) {
-            val width = homeGalleryPreferredWidth(HomeGalleryStyle.Playlist, pane)
-            assertTrue(HomeGalleryStyle.Playlist.baseHeight(width) > width)
-        }
+    fun widerPaneGainsSleevesRatherThanEnlargingAnySingleRecord() {
+        val edge = homePlaylistCoverWidth(560.dp)
+        assertEquals(200.dp, edge)
+        assertEquals(edge, homePlaylistCoverWidth(720.dp))
+        assertEquals(edge, homePlaylistCoverWidth(1040.dp))
+        assertTrue(edge * 2 + 8.dp <= 560.dp)
+        assertTrue(720.dp - (edge + 8.dp) * 3 >= 48.dp)
     }
 
     @Test
-    fun uprightPlaylistStillHasATwoLineTitleWhenExpanded() {
-        assertEquals(2, playlistCaptionLineLimit(172f, 172f))
-        assertEquals(2, playlistCaptionLineLimit(140f, 172f))
-        assertEquals(1, playlistCaptionLineLimit(110f, 172f))
+    fun collapsedOrTinyPanesNeverSupplyANegativeOrOversizedCover() {
+        assertEquals(0.dp, homePlaylistCoverWidth((-1).dp))
+        assertEquals(0.dp, homePlaylistCoverWidth(0.dp))
+        assertEquals(64.dp, homePlaylistCoverWidth(64.dp))
     }
 
     @Test
-    fun captionsFitMediumCardsAndRespectTheCapsuleEnds() {
-        val medium = Rect(30f, 0f, 154f, 120f)
-        // A centered 48px radius and a 16px baseline inset shave off 12.2px per side.
-        assertEquals(83, homeGalleryCaptionWidth(medium, 48f, 56f, 104f, 8f))
-        // An off-center mask gets the same text measure; its position is used at draw time.
-        assertEquals(83, homeGalleryCaptionWidth(medium.translate(20f, 5f), 48f, 61f, 109f, 8f))
-        val peek = Rect(10f, 0f, 58f, 120f)
-        assertTrue(homeGalleryCaptionWidth(peek, 24f, 56f, 104f, 8f) < 44)
-        assertEquals(0, homeGalleryCaptionWidth(medium, 48f, 3f, 121f, 8f))
+    fun aPageIsWholeSleevesIncludingTheirGapsAndWorksBackFromAPartialEnd() {
+        assertEquals(0, homePlaylistPageDistance(0, 240, 8))
+        assertEquals(0, homePlaylistPageDistance(560, 0, 8))
+        assertEquals(248, homePlaylistPageDistance(300, 240, 8))
+        assertEquals(496, homePlaylistPageDistance(488, 240, 8))
+        assertEquals(496, homePlaylistPageDistance(560, 240, 8))
+        // Two records barely overflow the pane. Scrolling back must not choose the already
+        // visible first index (zero); LazyListState can apply this delta up to the real start.
+        val partialEndOffset = 2 * 240 + 8 - 475
+        assertTrue(homePlaylistPageDistance(475, 240, 8) >= partialEndOffset)
+    }
+
+    @Test
+    fun shelfAndDialogUseTheSameOrderedOpenableRecordsEvenWithMalformedIds() {
+        val first = HomePlaylist(id = 7, name = "Untyped", cover = "", plays = 0L)
+        val last = HomePlaylist(id = Long.MAX_VALUE, name = "A different record")
+        val items = listOf(HomePlaylist(0L, "No id"), first, last, first.copy(name = "Duplicate"), HomePlaylist(-3L, "Bad id"))
+        assertEquals(listOf(first, last), openableHomePlaylists(items))
+        assertTrue(openableHomePlaylists(listOf(HomePlaylist(0L, ""))).isEmpty())
     }
 }

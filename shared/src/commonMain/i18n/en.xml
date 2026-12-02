@@ -134,7 +134,8 @@
     <string name="settings">Settings</string>
 
     <!-- Expressive page headings and controls -->
-    <string name="discoveryHeadingSubtitle">Find something to listen to</string>
+    <string name="homeSoundDiscovery">Sound discovery</string>
+    <string name="homeOpeningTracks">Opening tracks</string>
     <string name="browseDailyPicks">Browse picks</string>
     <string name="searchHeadingSubtitle">Find songs by title, artist or album</string>
     <string name="searchResultsTitle">Results</string>
@@ -974,8 +975,8 @@
     <string name="accountAndPlaylistsLoading">Loading account and playlists…</string>
     <string name="signInToSeePlaylistsTitle">Sign in to see your playlists</string>
     <string name="signInToSeePlaylistsMessage">Sign in to your NetEase Cloud Music account, and the playlists you've created and saved will show up here.</string>
-    <string name="signInToSeeRecommendationsTitle">Sign in to see your recommendations</string>
-    <string name="signInToSeeRecommendationsMessage">Sign in to your NetEase Cloud Music account, and Recommended playlists and Daily picks will show up here. You can still search and play without signing in.</string>
+    <string name="signInToSeeRecommendationsTitle">Your daily mix</string>
+    <string name="signInToSeeRecommendationsMessage">Sign in to NetEase Cloud Music for daily picks and playlists. Search and playback work without an account.</string>
     <string name="signInExpiredTitle">Your sign-in has expired</string>
     <string name="signInExpiredMessage">NetEase Cloud Music no longer accepts the saved sign-in. Sign in again to continue.</string>
     <string name="profileUnavailableTitle">Profile unavailable</string>

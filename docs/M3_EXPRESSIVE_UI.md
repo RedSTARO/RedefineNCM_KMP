@@ -36,7 +36,7 @@ precedence over every layout choice.
 
 | Routes | Focus / narrow-to-wide behavior |
 | --- | --- |
-| For You | Daily Picks pairs contrasting cover silhouettes with a compact track carousel. Play All and Browse sit directly under the track count, beside the artwork when space permits. Recommended Playlists uses upright capsule covers in a horizontal Multi-browse carousel and has a vertical alternative to see every playlist. On both rails, captions fit the moving mask and sit over a bottom scrim, not a separate badge. The feed and artwork scroll behind the status area while foreground controls are clipped to the safe region. Recognition remains actionable when signed out. |
+| For You | A two-part record jacket pairs an illustrated pressing with one main action: Play All when Daily Picks has tracks, Identify a Song otherwise. Loaded cover art replaces the printed insert; with no image the illustration is complete, not a loading tile. In a narrow pane the print sits above the label, on a wide one they share a spread. The separate uncontained playlist shelf puts names and plays below the artwork. Its companion track list previews the first three picks in order; Browse opens the whole list. These sections sit beside each other only when both are readable. Account recovery and cached results never block search or recognition. |
 | Search | When the Home pill is visible, switching between Home and Search connects it to the pinned editor with a container transform. Only the pill or an explicit search shortcut requests the keyboard. The editable field itself is laid out at its final bounds; the IME resizes only the scrollable body. |
 | Me | Keep cached identity and level visible, bound the profile wallpaper, and place device shortcuts before playlist groups. |
 | Daily Picks, playlist, album, artist | Give cover art, metadata and primary actions an adaptive header, with a smaller presentation in short windows. The playlist split button keeps Play All primary and opens Download All and Save as Local Playlist where available. |
@@ -50,16 +50,26 @@ roles, not a fixed footprint. The desktop playback strip, mini player and playba
 share player emphasis. Web boot and in-page lyrics use compatible neutral surfaces; the iOS
 Live Activity and the desktop lyric window remain native companions, not alternate app routes.
 
+## For You preview
+
+The [compact dark edition](previews/home/compact-dark-records.png) and the
+[wide light edition](previews/home/wide-light-records.png) show the actual Compose feed,
+not a mockup. They use fictional records, original offline cover images and no account.
+Regenerate them with `./gradlew :shared:jvmTest --tests '*HomeFeedRenderTest'`; additional
+frames cover guest mode, no cover at 160% text, account failure and a short Japanese window.
+
 ## Verification checklist
 
 - Walk each tab and pushed route, including loading, cached, empty and failure states. From
   Home, record the search field's container transform and its return. Check that the editor lands
   once and stays at the same bounds with the IME up or down. The draft, cursor and manual IME
   dismissal should survive resizing; a Home search opens the IME, a plain tab switch does not.
-- With loaded artwork, drag each Home gallery from start to end: confirm medium cards retain
-  readable captions on the bottom scrim, peeks change width, cards tap through, and all items
-  have a non-swipe path. Scroll the Daily Picks heading behind the status bar and back; the
-  title and actions must reappear while artwork still scrolls behind the status icons.
+- On Home, hold the primary action and check the record's response, then repeat with reduced
+  motion and a missing cover. Browse the playlist shelf by touch, mouse and the separate vertical
+  list; names should remain readable below the covers. Open any opening track or the full daily
+  list. Scroll the feature behind the status bar and back: artwork bleeds through but controls
+  stay clear. `HomeFeedRenderTest` renders the actual feed with offline fixtures and saves its
+  review frames to `shared/build/reports/home-design/`.
 - Use compact portrait, wide, short and narrow split-screen, and (on Android) a fold or hinge.
   Look for cut-off actions and double player entrances. Try light, dark, larger fonts and
   English, Chinese and Japanese. Keep a playlist, queue or editor open through a resize.
@@ -69,7 +79,8 @@ Live Activity and the desktop lyric window remain native companions, not alterna
 - Run common/JVM and Android host tests, build Android/Desktop/WASM, and run the Web boot tests.
   An iOS build and Dynamic Island/Lock Screen visual check need macOS/Xcode and compatible hardware.
 
-Design references: [Material layout](https://m3.material.io/foundations/layout/overview),
+Design references: [Building with M3 Expressive](https://m3.material.io/blog/building-with-m3-expressive),
+[Material carousels](https://m3.material.io/components/carousel/guidelines), [Material layout](https://m3.material.io/foundations/layout/overview),
 [lists](https://m3.material.io/components/lists/overview),
 [typography](https://m3.material.io/styles/typography/overview), and
 [motion](https://m3.material.io/styles/motion/overview).

@@ -21,7 +21,7 @@ class DailyRecommendationPlaybackTest {
                 song(id = 202L, title = "Second", artist = "Artist B"),
             )
 
-            replaceQueueWithDailyRecommendations(player, recommendations)
+            replaceQueueWithDailyRecommendations(player, recommendations.map { it.toMediaInfo() })
 
             val snapshot = player.queueSnapshot.value
             assertEquals(listOf("101", "202"), snapshot.items.map { it.id })
