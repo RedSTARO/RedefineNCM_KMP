@@ -630,11 +630,11 @@ jobs:
       # process (and its heap) across the debug test link and both optimized links.
       - name: Link optimized iOS simulator framework
         timeout-minutes: 45
-        run: ./gradlew --no-daemon --max-workers=1 --console=plain :shared:linkReleaseFrameworkIosSimulatorArm64
+        run: bash scripts/link_ci_ios_framework.sh iosSimulatorArm64
 
       - name: Link optimized iOS device framework
         timeout-minutes: 45
-        run: ./gradlew --no-daemon --max-workers=1 --console=plain :shared:linkReleaseFrameworkIosArm64
+        run: bash scripts/link_ci_ios_framework.sh iosArm64
 
       - name: Compile iOS app and Live Activity widget
         # Release drives Swift whole-module optimization and makes the Gradle build
