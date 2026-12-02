@@ -685,6 +685,7 @@
     <string name="recommendedPlaylists">Recommended playlists</string>
     <string name="viewAll">View all</string>
     <string name="viewAllRecommendedPlaylists">View all recommended playlists</string>
+    <string name="homeGalleryViewAll">View all {count}</string>
     <string name="playlistPlays">{playCount} plays</string>
     <string name="viewAllDailyPicks">View all songs in Daily picks</string>
     <string name="openSongRecognition">Open song recognition</string>

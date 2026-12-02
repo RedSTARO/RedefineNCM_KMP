@@ -18,7 +18,12 @@ import coil3.compose.AsyncImage
 
 /** One decorative image. Loading, missing, and failed art share the record's own printed sleeve. */
 @Composable
-internal fun HomePlaylistArtwork(item: HomePlaylist, modifier: Modifier, shape: Shape) {
+internal fun HomePlaylistArtwork(
+    item: HomePlaylist,
+    modifier: Modifier,
+    shape: Shape,
+    onImageLoaded: ((coil3.Image) -> Unit)? = null,
+) {
     val seed = item.id.hashCode() and Int.MAX_VALUE
     val scheme = MaterialTheme.colorScheme
     val (paper, ink) = when ((seed / 3) % 4) {
@@ -38,6 +43,7 @@ internal fun HomePlaylistArtwork(item: HomePlaylist, modifier: Modifier, shape: 
             contentScale = ContentScale.Crop,
             placeholder = sleeve,
             error = sleeve,
+            onSuccess = onImageLoaded?.let { loaded -> { state -> loaded(state.result.image) } },
         )
     }
 }

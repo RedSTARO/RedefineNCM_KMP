@@ -7,31 +7,34 @@ import kotlin.test.assertTrue
 
 class HomeGalleryTest {
     @Test
-    fun phoneLeavesARecognizableNextSleeveAndRoomForTheCaptions() {
+    fun compactFocalWidthLeavesSpaceForArtworkOnOtherKeylines() {
         for (pane in listOf(264.dp, 288.dp, 328.dp, 358.dp, 398.dp)) {
-            val edge = homePlaylistCoverWidth(pane)
-            assertTrue(edge >= 160.dp, "Cover too small in $pane")
-            assertTrue(pane - edge - 8.dp >= 48.dp, "No next-cover preview in $pane")
+            val focal = homeGalleryPreferredWidth(pane)
+            assertTrue(focal >= 164.dp, "Unreadable focal target in $pane")
+            assertTrue(pane - focal - 8.dp >= 48.dp, "No room for another sleeve in $pane")
         }
-        // A 390dp phone supplies 358dp after its two parent-owned gutters.
-        assertEquals(179.dp, homePlaylistCoverWidth(358.dp))
+        // At 390dp the parent gives 358dp. Leave room for a medium impression *and* a spine.
+        val remaining = 358.dp - homeGalleryPreferredWidth(358.dp) - 16.dp
+        assertTrue(remaining >= 100.dp + 48.dp)
     }
 
     @Test
-    fun widerPaneGainsSleevesRatherThanEnlargingAnySingleRecord() {
-        val edge = homePlaylistCoverWidth(560.dp)
-        assertEquals(200.dp, edge)
-        assertEquals(edge, homePlaylistCoverWidth(720.dp))
-        assertEquals(edge, homePlaylistCoverWidth(1040.dp))
-        assertTrue(edge * 2 + 8.dp <= 560.dp)
-        assertTrue(720.dp - (edge + 8.dp) * 3 >= 48.dp)
+    fun wideRacksAddOpenPrintsAndLargeTypeGetsALargerLabel() {
+        val preferred = homeGalleryPreferredWidth(683.dp)
+        assertEquals(216.dp, preferred)
+        assertEquals(preferred, homeGalleryPreferredWidth(1040.dp))
+        assertTrue(683.dp >= preferred * 2 + 16.dp + 48.dp)
+        val largeType = homeGalleryPreferredWidth(358.dp, 1.6f)
+        assertTrue(largeType > homeGalleryPreferredWidth(358.dp))
+        assertTrue(homeGalleryPlateHeight(largeType, 1.6f) > homeGalleryPlateHeight(preferred, 1f) + 48.dp)
     }
 
     @Test
-    fun collapsedOrTinyPanesNeverSupplyANegativeOrOversizedCover() {
-        assertEquals(0.dp, homePlaylistCoverWidth((-1).dp))
-        assertEquals(0.dp, homePlaylistCoverWidth(0.dp))
-        assertEquals(64.dp, homePlaylistCoverWidth(64.dp))
+    fun collapsedOrTinyPanesNeverSupplyANegativeOrOversizedFocalTarget() {
+        assertEquals(0.dp, homeGalleryPreferredWidth((-1).dp))
+        assertEquals(0.dp, homeGalleryPreferredWidth(0.dp))
+        assertEquals(64.dp, homeGalleryPreferredWidth(64.dp))
+        assertEquals(180.dp, homeGalleryPreferredWidth(180.dp, 2f))
     }
 
     @Test

@@ -36,7 +36,7 @@ precedence over every layout choice.
 
 | Routes | Focus / narrow-to-wide behavior |
 | --- | --- |
-| For You | A two-part record jacket pairs an illustrated pressing with one main action: Play All when Daily Picks has tracks, Identify a Song otherwise. Loaded cover art replaces the printed insert; with no image the illustration is complete, not a loading tile. In a narrow pane the print sits above the label, on a wide one they share a spread. The separate uncontained playlist shelf puts names and plays below the artwork. Its companion track list previews the first three picks in order; Browse opens the whole list. These sections sit beside each other only when both are readable. Account recovery and cached results never block search or recognition. |
+| For You | A two-part record jacket pairs an illustrated pressing with one main action: Play All when Daily Picks has tracks, Identify a Song otherwise. Loaded cover art replaces the printed insert; with no image the illustration is complete, not a loading tile. In a narrow pane the print sits above the label, on a wide one they share a spread. The playlist gallery uses Material's multi-browse keylines: printed covers open and narrow with the gesture. Title and plays sit on a solid index label rather than over the image. A spine keeps its number; the whole visible sleeve opens the playlist. Reduced motion uses equally sized sleeves and direct paging. Its companion track list previews the first three picks in order; Browse opens the whole list. These sections sit beside each other only when both are readable. Account recovery and cached results never block search or recognition. |
 | Search | When the Home pill is visible, switching between Home and Search connects it to the pinned editor with a container transform. Only the pill or an explicit search shortcut requests the keyboard. The editable field itself is laid out at its final bounds; the IME resizes only the scrollable body. |
 | Me | Keep cached identity and level visible, bound the profile wallpaper, and place device shortcuts before playlist groups. |
 | Daily Picks, playlist, album, artist | Give cover art, metadata and primary actions an adaptive header, with a smaller presentation in short windows. The playlist split button keeps Play All primary and opens Download All and Save as Local Playlist where available. |
@@ -55,8 +55,11 @@ Live Activity and the desktop lyric window remain native companions, not alterna
 The [compact dark edition](previews/home/compact-dark-records.png) and the
 [wide light edition](previews/home/wide-light-records.png) show the actual Compose feed,
 not a mockup. They use fictional records, original offline cover images and no account.
-Regenerate them with `./gradlew :shared:jvmTest --tests '*HomeFeedRenderTest'`; additional
-frames cover guest mode, no cover at 160% text, account failure and a short Japanese window.
+The [gallery drag and snap](previews/home/gallery-swipe.gif) is a slowed crop from the same
+running UI. Watch the flower cover open into a readable index card while its neighbour narrows.
+Regenerate the frames with `./gradlew :shared:jvmTest --tests '*HomeFeedRenderTest'`, then
+`python scripts/render_gallery_motion.py` (Pillow) for the GIF. Additional frames cover
+guest mode, no cover at 160% text, account failure and a short Japanese window.
 
 ## Verification checklist
 
@@ -65,8 +68,10 @@ frames cover guest mode, no cover at 160% text, account failure and a short Japa
   once and stays at the same bounds with the IME up or down. The draft, cursor and manual IME
   dismissal should survive resizing; a Home search opens the IME, a plain tab switch does not.
 - On Home, hold the primary action and check the record's response, then repeat with reduced
-  motion and a missing cover. Browse the playlist shelf by touch, mouse and the separate vertical
-  list; names should remain readable below the covers. Open any opening track or the full daily
+  motion and a missing cover. Drag the playlist gallery partway: the very same sleeve should
+  widen, not just move. Its paper label adapts to the aperture without losing the accessible
+  name or touching its neighbour. Try desktop arrows, Shift-wheel and the complete vertical
+  list; with reduced motion the sleeves move directly at a fixed width. Open any opening track or the full daily
   list. Scroll the feature behind the status bar and back: artwork bleeds through but controls
   stay clear. `HomeFeedRenderTest` renders the actual feed with offline fixtures and saves its
   review frames to `shared/build/reports/home-design/`.
