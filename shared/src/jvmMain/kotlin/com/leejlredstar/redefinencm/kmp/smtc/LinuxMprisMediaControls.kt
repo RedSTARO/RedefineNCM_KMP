@@ -171,7 +171,12 @@ internal class MprisService(
 
     fun update(next: MprisState) {
         val previous = state
-        if (next.playback.state == PlayerState.PLAYING) stoppedOccurrence.compareAndSet(next.stoppedOccurrence, null)
+        // combine may pair Stop's new marker with a queued PLAYING snapshot from before pause().
+        // Only a player that is actually playing this occurrence has resumed and can clear it.
+        val stopped = next.stoppedOccurrence
+        if (stopped != null && player.playbackOccurrence.value == stopped && player.state.value == PlayerState.PLAYING) {
+            stoppedOccurrence.compareAndSet(stopped, null)
+        }
         state = next
 
         val changed = linkedMapOf<String, Variant<*>>()
