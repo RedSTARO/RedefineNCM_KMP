@@ -964,10 +964,11 @@ keep the expressive artwork, wavy seek track and floating toolbar. Wide landscap
 edge-to-edge artwork palette, a permanent transport deck on the left and the existing AMLL
 viewport on the right. The inline pane and the dedicated lyric page share the renderer, the
 same media-scoped lyric and playback inputs, and the landscape-derived artwork backdrop. It
-uses Material Color Utilities' Celebi quantizer and Score to rank up to five cover seeds, then
-uses HCT content tonal palettes to keep the washes dark for white lyrics. Its decorative loop
-runs every 10 seconds while playing on the visible route. With reduced motion the gradient
-stays still and palette changes snap. The dedicated lyric route keeps opted-in video covers above
+uses Material Color Utilities' Celebi quantizer and Score to rank up to five cover seeds. Dark,
+muted HCT shades from those seeds form the background; the dominant cover hue supplies a single
+soft patch of light. It does not fill gaps with generated complementary colors. The light moves
+across the viewport in a 10-second loop only while playing on the visible route. With reduced
+motion the background stays still and palette changes snap. The dedicated lyric route keeps opted-in video covers above
 this palette once a frame is available; the inline pane does not start a second video or
 request lyrics separately.
 The lyrics shortcut pushes `PushedDest.FullLyric` → `AmllPlayerScreen` → `NativeAmllScreen`.

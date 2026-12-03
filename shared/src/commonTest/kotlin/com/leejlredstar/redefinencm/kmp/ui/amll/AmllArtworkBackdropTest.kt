@@ -1,51 +1,59 @@
 package com.leejlredstar.redefinencm.kmp.ui.amll
 
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import com.leejlredstar.redefinencm.kmp.ui.theme.contrastRatio
-import com.materialkolor.dynamiccolor.ColorSpec
+import com.leejlredstar.redefinencm.kmp.util.materialArtworkSeeds
 import com.materialkolor.hct.Hct
 import com.materialkolor.palettes.TonalPalette
-import com.materialkolor.scheme.SchemeContent
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AmllArtworkBackdropTest {
     @Test
-    fun coverSeedsBecomeContentAndHctTonesRatherThanRawSwatches() {
-        val seeds = listOf(Color.Red, Color.Blue, Color.Green, Color.Yellow, Color.Magenta).map { it.toArgb() }
-        val scheme = SchemeContent(Hct.fromInt(seeds.first()), true, 0.0, ColorSpec.SpecVersion.SPEC_2021)
-        val one = amllArtworkPalette(seeds.take(1))
-        val pair = amllArtworkPalette(seeds.take(2)).backdrop
-        val expanded = amllArtworkPalette(seeds).backdrop
-        assertEquals(Color.Red, one.accent)
-        assertEquals(Color(scheme.neutralVariantPalette.tone(20)), one.backdrop.base)
-        assertEquals(Color(scheme.secondaryPalette.tone(32)), one.backdrop.washes[2])
-        assertEquals(pair.base, expanded.base)
-        assertEquals(pair.washes.take(2), expanded.washes.take(2))
-        assertEquals(Color(TonalPalette.fromInt(seeds[1]).tone(34)), expanded.washes[0])
-        assertEquals(Color(scheme.primaryPalette.tone(30)), expanded.washes[1])
-        assertEquals(Color(TonalPalette.fromInt(seeds[2]).tone(32)), expanded.washes[2])
-        assertEquals(Color(TonalPalette.fromInt(seeds[3]).tone(28)), expanded.washes[3])
-        assertEquals(Color(TonalPalette.fromInt(seeds[4]).tone(32)), expanded.washes[4])
-        assertEquals(listOf(Color.Transparent, Color.Transparent), pair.washes.takeLast(2))
+    fun blueArtworkDoesNotGenerateAnUnrelatedVioletWash() {
+        val blue = 0xff2266bb.toInt()
+        val seeds = checkNotNull(materialArtworkSeeds(32, 32) { _, _ -> blue })
+        assertEquals(listOf(blue), seeds)
+        val source = Hct.fromInt(blue)
+        val palette = amllArtworkPalette(seeds)
+        assertEquals(Color(blue), palette.accent)
+        // A CONTENT scheme's tertiary for this cover is violet; all of our shades keep the
+        // sampled blue hue, with less chroma at the same hue rather than a new accent color.
+        for (shade in palette.backdrop.floor + palette.backdrop.light) {
+            val hct = Hct.fromInt(shade.toArgb())
+            assertTrue(abs(hct.hue - source.hue) < 8.0, "Unexpected hue ${hct.hue}")
+            assertTrue(hct.chroma < source.chroma)
+        }
+        assertEquals(Color(TonalPalette.fromHueAndChroma(source.hue, 26.0).tone(39)), palette.backdrop.light)
     }
 
     @Test
-    fun emptySeedListStaysNeutral() {
+    fun additionalCoverColorsTintTheFloorWithoutChangingTheMovingLight() {
+        val colors = listOf(Color.Blue, Color.Yellow, Color.Green, Color.Magenta, Color.Cyan)
+        val one = amllArtworkPalette(listOf(colors.first().toArgb())).backdrop
+        val expanded = amllArtworkPalette(colors.map { it.toArgb() }).backdrop
+        assertEquals(one.light, expanded.light)
+        assertEquals(one.floor.first(), expanded.floor.first())
+        assertEquals(5, expanded.floor.size)
+        for (i in 1..4) assertTrue(one.floor[i] != expanded.floor[i])
+    }
+
+    @Test
+    fun emptySeedListStaysNeutralAndHasTonalContrastForMovement() {
         val neutral = amllArtworkPalette(emptyList())
         assertNull(neutral.accent)
-        for (color in listOf(neutral.backdrop.base) + neutral.backdrop.washes) {
+        for (color in neutral.backdrop.floor + neutral.backdrop.light) {
             assertEquals(color.red, color.green)
             assertEquals(color.green, color.blue)
         }
+        assertTrue(neutral.backdrop.light.luminance() > neutral.backdrop.floor.maxOf { it.luminance() } * 2)
     }
 
     @Test
@@ -55,16 +63,16 @@ class AmllArtworkBackdropTest {
             amllArtworkPalette(List(5) { colors[(start + it) % colors.size].toArgb() }).backdrop
         } + amllArtworkPalette(emptyList()).backdrop
         for (from in plans) for (to in plans) for (fraction in listOf(0f, 0.25f, 0.5f, 0.75f, 1f)) {
-            val base = blendAmllBackdropColor(from.base, to.base, fraction)
-            val washes = from.washes.zip(to.washes) { a, b -> blendAmllBackdropColor(a, b, fraction) }
-            for (fill in listOf(base) + washes.map { it.compositeOver(base) }) {
+            val (floor, light) = from.blendTo(to, fraction)
+            for (base in floor) for (alpha in listOf(0f, 0.25f, 0.5f, 0.75f, 1f)) {
+                val fill = light.copy(alpha = alpha).compositeOver(base)
                 assertTrue(contrastRatio(Color.White.copy(alpha = 0.78f), fill) >= 4.5f, "Unreadable over $fill")
             }
         }
     }
 
     @Test
-    fun aNewWashFadesInWithoutDarkeningItsHue() {
+    fun aNewLightFadesInWithoutDarkeningItsHue() {
         assertEquals(Color.Blue.copy(alpha = 0.5f), blendAmllBackdropColor(Color.Transparent, Color.Blue, 0.5f))
         assertEquals(Color.Blue.copy(alpha = 0.5f), blendAmllBackdropColor(Color.Blue, Color.Transparent, 0.5f))
     }
@@ -80,17 +88,18 @@ class AmllArtworkBackdropTest {
     }
 
     @Test
-    fun driftLoopsSeamlesslyAndWorksInEitherOrientation() {
-        for (size in listOf(Size(1200f, 600f), Size(400f, 900f))) for (phase in listOf(0.0, 1.7, 5.6)) {
-            val start = amllBackdropDrift(0f, phase, size)
-            val end = amllBackdropDrift(1f, phase, size)
-            assertEquals(Offset.Zero, start)
+    fun lightMakesAVisiblePassWithinTheViewportAndLoopsSeamlessly() {
+        for (size in listOf(Size(1200f, 600f), Size(400f, 900f))) {
+            val start = amllBackdropLightCenter(0f, size)
+            val end = amllBackdropLightCenter(1f, size)
             assertEquals(start.x, end.x, 0.001f)
             assertEquals(start.y, end.y, 0.001f)
-            val middle = amllBackdropDrift(0.5f, phase, size)
-            assertNotEquals(start, middle)
-            assertTrue(abs(middle.x) <= size.width * 0.24f)
-            assertTrue(abs(middle.y) <= size.height * 0.28f)
+            assertTrue(amllBackdropLightCenter(0.5f, size).x - start.x >= size.width * 0.5f)
+            for (step in 0..20) {
+                val point = amllBackdropLightCenter(step / 20f, size)
+                assertTrue(point.x in (size.width * 0.19f)..(size.width * 0.81f))
+                assertTrue(point.y in (size.height * 0.27f)..(size.height * 0.73f))
+            }
         }
     }
 }

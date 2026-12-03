@@ -14,10 +14,8 @@ import coil3.compose.LocalPlatformContext
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import com.leejlredstar.redefinencm.kmp.util.materialArtworkSeedsFromCoilImage
-import com.materialkolor.dynamiccolor.ColorSpec
 import com.materialkolor.hct.Hct
 import com.materialkolor.palettes.TonalPalette
-import com.materialkolor.scheme.SchemeContent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -28,58 +26,40 @@ internal data class AmllArtworkPalette(
     val hasArtwork: Boolean = true,
 )
 
-private val NeutralArtwork = TonalPalette.fromHueAndChroma(0.0, 0.0).let { neutral ->
-    AmllArtworkPalette(accent = null, backdrop = backdropColors(neutral, neutral, neutral, neutral))
-}
-private val FallbackArtwork = NeutralArtwork.copy(hasArtwork = false)
+private val FloorTones = listOf(22, 19, 16, 17, 21)
+private const val FloorChroma = 15.0
+private const val LightChroma = 26.0
+private const val LightTone = 39
 
-internal fun amllArtworkPalette(seeds: List<Int>): AmllArtworkPalette {
-    val seed = seeds.firstOrNull() ?: return NeutralArtwork
-    val scheme = SchemeContent(
-        sourceColorHct = Hct.fromInt(seed),
-        isDark = true,
-        contrastLevel = 0.0,
-        specVersion = ColorSpec.SpecVersion.SPEC_2021,
-    )
-    fun coverPalette(index: Int): TonalPalette? = seeds.getOrNull(index)?.let { TonalPalette.fromInt(it) }
-    val secondary = coverPalette(1)
+private val NeutralArtwork = buildAmllArtworkPalette(emptyList())
+private val FallbackArtwork = NeutralArtwork.copy(
+    hasArtwork = false,
+    backdrop = NeutralArtwork.backdrop.copy(light = Color.Transparent),
+)
+
+internal fun amllArtworkPalette(seeds: List<Int>): AmllArtworkPalette =
+    if (seeds.isEmpty()) NeutralArtwork else buildAmllArtworkPalette(seeds)
+
+private fun buildAmllArtworkPalette(seeds: List<Int>): AmllArtworkPalette {
+    val source = seeds.map { Hct.fromInt(it) }
+    val dominant = source.firstOrNull()
+    // These are backdrop shades, not UI roles. In particular, never use a generated tertiary
+    // hue here: even a wholly blue cover can get a violet tertiary from SchemeContent.
+    // The other cover seeds tint the shadow subtly instead of competing as bright moving spots.
     return AmllArtworkPalette(
-        accent = Color(seed),
-        backdrop = backdropColors(
-            neutral = scheme.neutralVariantPalette,
-            primary = scheme.primaryPalette,
-            secondary = secondary ?: scheme.tertiaryPalette,
-            tertiary = coverPalette(2) ?: if (secondary == null) scheme.secondaryPalette else scheme.tertiaryPalette,
-            fourth = coverPalette(3),
-            fifth = coverPalette(4),
+        accent = seeds.firstOrNull()?.let { Color(it) },
+        backdrop = AmllBackdropColors(
+            floor = FloorTones.mapIndexed { i, tone ->
+                (source.getOrNull(i) ?: dominant).backdropTone(tone, FloorChroma)
+            },
+            light = dominant.backdropTone(LightTone, LightChroma),
         ),
     )
 }
 
-private fun backdropColors(
-    neutral: TonalPalette,
-    primary: TonalPalette,
-    secondary: TonalPalette,
-    tertiary: TonalPalette,
-    fourth: TonalPalette? = null,
-    fifth: TonalPalette? = null,
-): AmllBackdropColors {
-    // Keep the horizontal layout's cooler top and warmer cover-side wash where the palette allows.
-    fun coolness(palette: TonalPalette): Float = Color(palette.tone(32)).let { it.blue - it.red }
-    val (cool, warm) = if (coolness(primary) >= coolness(secondary)) primary to secondary else secondary to primary
-    // These gradient tones are app choices, not standard Material roles. They keep the white
-    // lyric and transport foreground readable even when the cover is very bright.
-    return AmllBackdropColors(
-        base = Color(neutral.tone(20)),
-        washes = listOf(
-            Color(cool.tone(34)),
-            Color(warm.tone(30)),
-            Color(tertiary.tone(32)),
-            fourth?.tone(28)?.let { Color(it) } ?: Color.Transparent,
-            fifth?.tone(32)?.let { Color(it) } ?: Color.Transparent,
-        ),
-    )
-}
+private fun Hct?.backdropTone(tone: Int, chromaLimit: Double): Color = Color(
+    TonalPalette.fromHueAndChroma(this?.hue ?: 0.0, this?.chroma?.coerceAtMost(chromaLimit) ?: 0.0).tone(tone),
+)
 
 /** Null while the current cover loads. Missing or achromatic artwork has a neutral palette. */
 @Composable

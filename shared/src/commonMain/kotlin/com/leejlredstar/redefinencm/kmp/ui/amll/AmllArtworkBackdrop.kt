@@ -34,7 +34,12 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 @Immutable
-internal data class AmllBackdropColors(val base: Color, val washes: List<Color>)
+internal data class AmllBackdropColors(val floor: List<Color>, val light: Color) {
+    fun blendTo(to: AmllBackdropColors, fraction: Float): AmllBackdropColors = AmllBackdropColors(
+        floor = floor.zip(to.floor) { a, b -> blendAmllBackdropColor(a, b, fraction) },
+        light = blendAmllBackdropColor(light, to.light, fraction),
+    )
+}
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -60,34 +65,27 @@ internal fun AmllArtworkBackdrop(
         val from = if (blending) checkNotNull(outgoing) else if (reducedMotion) colors else palette.from
         val to = if (blending) checkNotNull(incoming) else if (reducedMotion) colors else palette.to
         val fraction = if (blending) checkNotNull(transition).weight else palette.fraction
-        val base = blendAmllBackdropColor(from.base, to.base, fraction)
-        val washes = Washes.mapIndexedNotNull { index, wash ->
-            val shade = blendAmllBackdropColor(from.washes[index], to.washes[index], fraction)
-            if (shade.alpha == 0f) return@mapIndexedNotNull null
-            val center = Offset(wash.x * size.width, wash.y * size.height)
-            // Keep the reference circles on wide screens, then stretch them vertically on
-            // tall phones so the bottom of the viewport receives the same color treatment.
-            val brush = Brush.radialGradient(
-                0f to shade,
-                0.42f to shade.copy(alpha = shade.alpha * 0.76f),
-                1f to shade.copy(alpha = 0f),
-                center = center,
-                radius = (wash.radius * size.width).coerceAtLeast(1f),
-            )
-            Triple(wash, center, brush)
-        }
-        val aspect = if (size.width > 0f) (size.height / size.width).coerceIn(0.72f, 2.5f) else 1f
+        val (floor, shade) = from.blendTo(to, fraction)
+        val background = Brush.linearGradient(floor, end = Offset(size.width, size.height))
+        val radius = (size.width * 0.56f).coerceAtLeast(1f)
+        val stretch = (size.height * 0.74f).coerceAtLeast(1f) / radius
+        val light = if (shade.alpha > 0f) Brush.radialGradient(
+            0f to shade,
+            0.45f to shade.copy(alpha = shade.alpha * 0.65f),
+            1f to shade.copy(alpha = 0f),
+            center = Offset.Zero,
+            radius = radius,
+        ) else null
         onDrawBehind {
-            drawRect(base)
-            // Read the clock in draw, not composition/cache construction: a drifting wash only
-            // changes a canvas transform, not the shader, lyric layout or control island.
-            val time = phase.value
-            clipRect {
-                for ((wash, center, brush) in washes) {
-                    val offset = amllBackdropDrift(time, wash.phase, size)
-                    translate(offset.x, offset.y) {
-                        scale(scaleX = 1f, scaleY = aspect, pivot = center) {
-                            drawRect(brush, size = size * 3f, topLeft = Offset(-size.width, -size.height))
+            drawRect(background)
+            if (light != null) {
+                // Keep the light inside the frame rather than moving the tails of several
+                // offscreen washes. Only a canvas transform changes on animation frames.
+                val center = amllBackdropLightCenter(phase.value, size)
+                clipRect {
+                    translate(center.x, center.y) {
+                        scale(scaleX = 1f, scaleY = stretch, pivot = Offset.Zero) {
+                            drawCircle(light, radius, center = Offset.Zero)
                         }
                     }
                 }
@@ -95,16 +93,6 @@ internal fun AmllArtworkBackdrop(
         }
     })
 }
-
-private val Washes = listOf(
-    Wash(0.06f, 0.00f, 0.78f, 0.0),
-    Wash(0.13f, 0.83f, 0.71f, 1.7),
-    Wash(0.94f, 0.15f, 0.74f, 3.4),
-    Wash(0.71f, 0.86f, 0.55f, 4.8),
-    Wash(0.42f, 0.40f, 0.50f, 5.6),
-)
-
-private data class Wash(val x: Float, val y: Float, val radius: Float, val phase: Double)
 
 private class BackdropPaletteTransition(initial: AmllBackdropColors) {
     var from by mutableStateOf(initial)
@@ -121,10 +109,7 @@ private class BackdropPaletteTransition(initial: AmllBackdropColors) {
             fraction = 1f
         } else if (colors != to || fraction < 1f) {
             // A skip during a fade starts from the colors actually on screen.
-            from = AmllBackdropColors(
-                blendAmllBackdropColor(from.base, to.base, fraction),
-                from.washes.zip(to.washes) { a, b -> blendAmllBackdropColor(a, b, fraction) },
-            )
+            from = from.blendTo(to, fraction)
             to = colors
             fraction = 0f
             animate(0f, 1f, animationSpec = fade) { value, _ -> fraction = value.coerceIn(0f, 1f) }
@@ -165,10 +150,10 @@ internal fun advanceAmllBackdropPhase(phase: Float, frameDeltaNanos: Long): Floa
     return (phase + elapsed / BackdropCycleNanos) % 1f
 }
 
-internal fun amllBackdropDrift(cycle: Float, phase: Double, size: Size): Offset {
-    val angle = 2 * PI * cycle + phase
+internal fun amllBackdropLightCenter(cycle: Float, size: Size): Offset {
+    val angle = 2 * PI * cycle
     return Offset(
-        x = size.width * 0.12f * (sin(angle) - sin(phase)).toFloat(),
-        y = size.height * 0.14f * (cos(angle) - cos(phase)).toFloat(),
+        x = size.width * (0.5f - 0.30f * cos(angle).toFloat()),
+        y = size.height * (0.5f + 0.22f * sin(angle).toFloat()),
     )
 }
