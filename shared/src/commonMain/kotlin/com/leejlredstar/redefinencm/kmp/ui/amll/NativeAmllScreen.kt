@@ -116,10 +116,9 @@ fun NativeAmllScreen(
     val isPlaying by viewModel.isPlaying.collectAsState()
     val primaryArtworkUri = metadata?.artworkUri
     val fallbackArtworkUri = remoteArtworkUri.takeIf { localArtworkActive }
-    val swatches = rememberDisplayedAmllSwatches(rememberAmllBackdropSwatches(primaryArtworkUri, fallbackArtworkUri))
-    val backdrop = remember(swatches) { amllBackdropColors(swatches) }
+    val artwork = rememberDisplayedAmllPalette(rememberAmllArtworkPalette(primaryArtworkUri, fallbackArtworkUri))
     val accent by animateColorAsState(
-        targetValue = swatches.firstOrNull() ?: AmllBackdropFallback,
+        targetValue = artwork.accent ?: DarkColors.primaryContainer,
         animationSpec = if (reducedMotion) snap() else MaterialTheme.motionScheme.slowEffectsSpec(),
         label = "fullLyricArtworkAccent",
     )
@@ -143,8 +142,8 @@ fun NativeAmllScreen(
             modifier = Modifier.fillMaxSize(),
         ) { modifier, videoReady ->
             AmllArtworkBackdrop(
-                colors = backdrop,
-                animate = isActive && isPlaying && swatches.isNotEmpty() && !videoReady,
+                colors = artwork.backdrop,
+                animate = isActive && isPlaying && artwork.hasArtwork && !videoReady,
                 reducedMotion = reducedMotion,
                 modifier = modifier,
             )

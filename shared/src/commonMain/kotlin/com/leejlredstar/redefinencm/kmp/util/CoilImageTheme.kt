@@ -13,5 +13,5 @@ import coil3.Image
  */
 expect fun themeColorFromCoilImage(image: Image, preferStyle: Int = 0): Long?
 
-/** The vibrant-first primary followed by distinct, populated hue families from the cover. */
-internal expect fun artworkBackdropSwatches(image: Image): List<Long>
+/** Material 3 seed candidates from a Coil bitmap, or null if no pixels could be sampled. */
+internal expect fun materialArtworkSeedsFromCoilImage(image: Image): List<Int>?

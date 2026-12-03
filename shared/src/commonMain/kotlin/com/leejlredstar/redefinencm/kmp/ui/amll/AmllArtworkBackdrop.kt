@@ -29,49 +29,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import com.leejlredstar.redefinencm.kmp.ui.component.TransitionVisual
-import com.leejlredstar.redefinencm.kmp.ui.theme.DarkColors
-import com.leejlredstar.redefinencm.kmp.ui.theme.toColor
-import com.leejlredstar.redefinencm.kmp.ui.theme.toOklch
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-internal val AmllBackdropFallback = DarkColors.primaryContainer
-
-@Composable
-internal fun rememberAmllBackdropColors(swatches: List<Color>?): AmllBackdropColors? =
-    remember(swatches) { swatches?.let(::amllBackdropColors) }
-
 @Immutable
 internal data class AmllBackdropColors(val base: Color, val washes: List<Color>)
-
-internal fun amllBackdropColors(swatches: List<Color>): AmllBackdropColors {
-    val primary = swatches.firstOrNull() ?: AmllBackdropFallback
-    val secondary = swatches.getOrElse(1) { primary }
-    val (cool, warm) = if (primary.blue - primary.red >= secondary.blue - secondary.red) {
-        primary to secondary
-    } else {
-        secondary to primary
-    }
-    fun tone(swatch: Color, lightness: Float, maxChroma: Float): Color {
-        val source = swatch.toOklch()
-        return source.copy(lightness = lightness, chroma = minOf(source.chroma, maxChroma)).toColor()
-    }
-    // Keep the landscape tones, with cool light at the top and a warmer wash near the cover.
-    // All of the added colors stay dark enough for white lyrics, controls, and system bars.
-    val top = tone(cool, 0.415f, 0.16f)
-    val lowerLeft = tone(warm, 0.36f, 0.145f)
-    return AmllBackdropColors(
-        base = tone(cool, 0.335f, 0.115f),
-        washes = listOf(
-            top,
-            lowerLeft,
-            swatches.getOrNull(2)?.let { tone(it, 0.38f, 0.14f) } ?: lerp(top, lowerLeft, 0.78f),
-            swatches.getOrNull(3)?.let { tone(it, 0.36f, 0.13f) } ?: Color.Transparent,
-            swatches.getOrNull(4)?.let { tone(it, 0.39f, 0.14f) } ?: Color.Transparent,
-        ),
-    )
-}
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -176,7 +139,9 @@ internal fun blendAmllBackdropColor(from: Color, to: Color, fraction: Float): Co
     else -> lerp(from, to, fraction)
 }
 
-private const val BackdropCycleNanos = 36_000_000_000f
+// The ambient orbit is app motion, not a Material transition token. Palette changes above
+// still use the theme's slow effects spring.
+private const val BackdropCycleNanos = 10_000_000_000f
 
 @Composable
 private fun rememberBackdropPhase(animate: Boolean): State<Float> {
@@ -186,14 +151,18 @@ private fun rememberBackdropPhase(animate: Boolean): State<Float> {
         var previous = withFrameNanos { it }
         while (true) {
             withFrameNanos { now ->
-                // A stalled UI or hidden browser tab should not jump the background on return.
-                val elapsed = (now - previous).coerceIn(0L, 64_000_000L)
+                phase.floatValue = advanceAmllBackdropPhase(phase.floatValue, now - previous)
                 previous = now
-                phase.floatValue = (phase.floatValue + elapsed / BackdropCycleNanos) % 1f
             }
         }
     }
     return phase
+}
+
+internal fun advanceAmllBackdropPhase(phase: Float, frameDeltaNanos: Long): Float {
+    // A stalled UI or hidden browser tab should not jump the colors on return.
+    val elapsed = frameDeltaNanos.coerceIn(0L, 64_000_000L)
+    return (phase + elapsed / BackdropCycleNanos) % 1f
 }
 
 internal fun amllBackdropDrift(cycle: Float, phase: Double, size: Size): Offset {

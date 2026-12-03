@@ -132,12 +132,9 @@ import androidx.compose.ui.unit.sp
 import com.leejlredstar.amll.compose.nextAmllArtworkUriAfterFailure
 import com.leejlredstar.redefinencm.kmp.ui.adaptive.LocalWindowFold
 import com.leejlredstar.redefinencm.kmp.ui.amll.AmllArtworkBackdrop
-import com.leejlredstar.redefinencm.kmp.ui.amll.AmllBackdropFallback
 import com.leejlredstar.redefinencm.kmp.ui.amll.LandscapeNowPlayingLyrics
-import com.leejlredstar.redefinencm.kmp.ui.amll.amllBackdropColors
-import com.leejlredstar.redefinencm.kmp.ui.amll.rememberAmllBackdropColors
-import com.leejlredstar.redefinencm.kmp.ui.amll.rememberAmllBackdropSwatches
-import com.leejlredstar.redefinencm.kmp.ui.amll.rememberDisplayedAmllSwatches
+import com.leejlredstar.redefinencm.kmp.ui.amll.rememberAmllArtworkPalette
+import com.leejlredstar.redefinencm.kmp.ui.amll.rememberDisplayedAmllPalette
 import com.leejlredstar.redefinencm.kmp.ui.theme.DarkColors
 import com.leejlredstar.redefinencm.kmp.ui.theme.buildContentAccentPalette
 import com.leejlredstar.redefinencm.kmp.getPlatform
@@ -271,9 +268,8 @@ fun NowPlayingScreen(
             val deckMedia = localMedia?.takeIf { it.id == media?.id } ?: media
             val artworkUri = deckMedia?.artworkUri
             val fallback = deckMedia?.takeIf { it.artworkUri != media?.artworkUri }?.let { media?.artworkUri }
-            val loadedSwatches = rememberAmllBackdropSwatches(artworkUri, fallback)
-            val swatches = rememberDisplayedAmllSwatches(loadedSwatches)
-            val backdrop = remember(swatches) { amllBackdropColors(swatches) }
+            val loadedPalette = rememberAmllArtworkPalette(artworkUri, fallback)
+            val backdropArtwork = rememberDisplayedAmllPalette(loadedPalette)
             val blend = visual?.takeUnless { reducedMotion }
             val outgoingBackdrop = if (blend != null) {
                 // Freeze the outgoing source, including a local cover, when the metadata swaps.
@@ -281,20 +277,20 @@ fun NowPlayingScreen(
                     if (blend.outgoing.id == deckMedia?.id) artworkUri to fallback
                     else blend.outgoing.artworkUri to null
                 }
-                val outgoingSwatches = if (outgoingUri == artworkUri && outgoingFallback == fallback) {
-                    loadedSwatches
+                val outgoingPalette = if (outgoingUri == artworkUri && outgoingFallback == fallback) {
+                    loadedPalette
                 } else {
-                    rememberAmllBackdropSwatches(outgoingUri, outgoingFallback)
+                    rememberAmllArtworkPalette(outgoingUri, outgoingFallback)
                 }
-                rememberAmllBackdropColors(outgoingSwatches)
+                outgoingPalette?.backdrop
             } else null
             val incomingBackdrop = if (blend != null) {
-                val incomingSwatches = if (blend.incoming.artworkUri == artworkUri) loadedSwatches
-                else rememberAmllBackdropSwatches(blend.incoming.artworkUri)
-                // Do not blend towards a default gray while the next cover hasn't loaded yet.
-                rememberAmllBackdropColors(incomingSwatches?.takeIf { it.isNotEmpty() })
+                val nextPalette = if (blend.incoming.artworkUri == artworkUri) loadedPalette
+                else rememberAmllArtworkPalette(blend.incoming.artworkUri)
+                // Wait for the incoming cover before blending; use neutral for truly gray art.
+                nextPalette?.takeIf { it.hasArtwork }?.backdrop
             } else null
-            val deckAccent = swatches.firstOrNull() ?: AmllBackdropFallback
+            val deckAccent = backdropArtwork.accent ?: DarkColors.primaryContainer
             val darkPalette = remember(deckAccent) { buildContentAccentPalette(deckAccent, DarkColors) }
             var previousVolume by rememberSaveable { mutableStateOf(1f) }
             val changeVolume: (Float) -> Unit = { volume ->
@@ -303,8 +299,8 @@ fun NowPlayingScreen(
             }
             // Background covers the window; only the deck and lyric column take the safe insets.
             AmllArtworkBackdrop(
-                colors = backdrop,
-                animate = isActive && nowPlaying.isPlaying && swatches.isNotEmpty(),
+                colors = backdropArtwork.backdrop,
+                animate = isActive && nowPlaying.isPlaying && backdropArtwork.hasArtwork,
                 reducedMotion = reducedMotion,
                 modifier = Modifier.matchParentSize(),
                 outgoing = outgoingBackdrop,

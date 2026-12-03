@@ -27,12 +27,8 @@ actual fun themeColorFromCoilImage(image: Image, preferStyle: Int): Long? {
     }
 }
 
-internal actual fun artworkBackdropSwatches(image: Image): List<Long> = try {
-    val bitmap = (image as? BitmapImage)?.bitmap
-    if (bitmap == null) emptyList() else {
-        val primary = rgb555ThemeColor(bitmap.width, bitmap.height, preferStyle = 1, bitmap::getColor)
-        artworkBackdropSwatches(primary, bitmap.width, bitmap.height, bitmap::getColor)
-    }
+internal actual fun materialArtworkSeedsFromCoilImage(image: Image): List<Int>? = try {
+    (image as? BitmapImage)?.bitmap?.let { materialArtworkSeeds(it.width, it.height, it::getColor) }
 } catch (_: Throwable) {
-    emptyList()
+    null
 }

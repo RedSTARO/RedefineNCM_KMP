@@ -964,9 +964,10 @@ keep the expressive artwork, wavy seek track and floating toolbar. Wide landscap
 edge-to-edge artwork palette, a permanent transport deck on the left and the existing AMLL
 viewport on the right. The inline pane and the dedicated lyric page share the renderer, the
 same media-scoped lyric and playback inputs, and the landscape-derived artwork backdrop. It
-uses up to five distinct cover colors, held to dark tones for white lyrics, and drifts gently
-while playback is active and the route is visible. With reduced motion the gradient stays
-still and palette changes snap. The dedicated lyric route keeps opted-in video covers above
+uses Material Color Utilities' Celebi quantizer and Score to rank up to five cover seeds, then
+uses HCT content tonal palettes to keep the washes dark for white lyrics. Its decorative loop
+runs every 10 seconds while playing on the visible route. With reduced motion the gradient
+stays still and palette changes snap. The dedicated lyric route keeps opted-in video covers above
 this palette once a frame is available; the inline pane does not start a second video or
 request lyrics separately.
 The lyrics shortcut pushes `PushedDest.FullLyric` → `AmllPlayerScreen` → `NativeAmllScreen`.
@@ -1123,6 +1124,7 @@ latest require the live verification pass described under Goal #4.
 | Concurrency | `kotlinx-coroutines-core 1.11.0` | commonMain |
 | DI | Koin `4.2.1`: koin-core, koin-compose | commonMain |
 | Images | Coil `3.5.0`: coil-compose (group `io.coil-kt.coil3`) | commonMain |
+| AMLL artwork color | `com.materialkolor:material-color-utilities` `4.1.1` (newer stable AARs require compileSdk 37) | commonMain |
 | Web runtime | `kotlinx-browser 0.5.0` + Ktor JS engine `3.5.0` | wasmJsMain |
 | Desktop native APIs | JNA `5.14.0` + dbus-java `5.2.0` | jvmMain |
 | Desktop audio + dynamic video | JavaCV `1.5.13` + FFmpeg `8.0.1-1.5.13` (host classifier only) — decodes playback audio and dynamic-cover frames; output stays `javax.sound.sampled` | jvmMain |

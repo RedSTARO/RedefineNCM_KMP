@@ -10,6 +10,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -28,7 +29,8 @@ class AmllBackdropRenderingTest {
             override val lifecycle = LifecycleRegistry.createUnsafe(this)
         }
         owner.lifecycle.currentState = Lifecycle.State.STARTED
-        val colors = amllBackdropColors(listOf(Color.Red, Color.Blue, Color.Green, Color.Yellow, Color.Magenta))
+        val seeds = listOf(Color.Red, Color.Blue, Color.Green, Color.Yellow, Color.Magenta).map { it.toArgb() }
+        val colors = amllArtworkPalette(seeds).backdrop
         var playing by mutableStateOf(true)
         var reducedMotion by mutableStateOf(false)
         val scene = ImageComposeScene(width = 240, height = 400) {

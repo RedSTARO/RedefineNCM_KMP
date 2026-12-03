@@ -81,6 +81,41 @@ the Apache License 2.0. The full license text is in
 [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt) and is also shipped as a common application
 resource.
 
+## Material Color Utilities (AMLL artwork)
+
+The AMLL backdrop uses `com.materialkolor:material-color-utilities:4.1.1`,
+[MaterialKolor's Kotlin Multiplatform port](https://github.com/jordond/MaterialKolor/tree/4.1.1/material-color-utilities)
+of Google's [Material Color Utilities](https://github.com/material-foundation/material-color-utilities).
+The color engine is Copyright 2021 Google LLC and is distributed under the
+[Apache License 2.0](LICENSES/Apache-2.0.txt), also shipped as an app resource.
+Its transitive dependency [Poko annotations 0.21.1](https://github.com/drewhamilton/Poko/tree/0.21.1)
+is also Apache-2.0. MaterialKolor's repository carries the following
+[MIT notice](https://github.com/jordond/MaterialKolor/blob/4.1.1/LICENSE):
+
+```text
+MIT License
+
+Copyright (c) 2025 Jordon de Hoog
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Desktop dynamic-cover video decoding
 
 Desktop/JVM distributions include these direct runtime components:

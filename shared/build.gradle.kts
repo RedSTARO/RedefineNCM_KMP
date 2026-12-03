@@ -613,6 +613,7 @@ kotlin {
             implementation(libs.compose.runtime)
             implementation(libs.compose.foundation)
             implementation(libs.compose.material3)
+            implementation(libs.material.color.utilities)
             // 图标使用自绘 Material Symbols（ui/icon/AppIcons.kt），不依赖已弃用的 materialIconsExtended
             implementation(libs.compose.ui)
             implementation(libs.compose.components.resources)

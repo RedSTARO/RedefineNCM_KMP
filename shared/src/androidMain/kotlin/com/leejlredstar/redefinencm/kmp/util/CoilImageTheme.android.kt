@@ -36,18 +36,17 @@ actual fun themeColorFromCoilImage(image: Image, preferStyle: Int): Long? {
     return extracted
 }
 
-internal actual fun artworkBackdropSwatches(image: Image): List<Long> {
-    val bitmap = (image as? BitmapImage)?.bitmap ?: return emptyList()
+internal actual fun materialArtworkSeedsFromCoilImage(image: Image): List<Int>? {
+    val bitmap = (image as? BitmapImage)?.bitmap ?: return null
     return try {
         val (sample, shouldRecycle) = createPaletteSample(bitmap)
         try {
-            val primary = Palette.from(sample).generate().themeColor(preferStyle = 1)
-            artworkBackdropSwatches(primary, sample.width, sample.height, sample::getPixel)
+            materialArtworkSeeds(sample.width, sample.height, sample::getPixel)
         } finally {
             if (shouldRecycle && !sample.isRecycled) sample.recycle()
         }
     } catch (_: Exception) {
-        emptyList()
+        null
     }
 }
 

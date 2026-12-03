@@ -18,6 +18,8 @@ kotlinx-serialization = "1.11.0"
 ktor = "3.5.0"
 okio = "3.17.0"
 material3 = "1.11.0-alpha07"
+# Newer MCU Android AARs require compileSdk 37. Keep the color engine separate from Compose.
+materialColorUtilities = "4.1.1"
 media3 = "1.10.1"
 litert = "2.2.0"
 slf4j = "2.0.16"
@@ -59,6 +61,7 @@ androidx-lifecycle-runtimeCompose = { module = "org.jetbrains.androidx.lifecycle
 compose-runtime = { module = "org.jetbrains.compose.runtime:runtime", version.ref = "composeMultiplatform" }
 compose-foundation = { module = "org.jetbrains.compose.foundation:foundation", version.ref = "composeMultiplatform" }
 compose-material3 = { module = "org.jetbrains.compose.material3:material3", version.ref = "material3" }
+material-color-utilities = { module = "com.materialkolor:material-color-utilities", version.ref = "materialColorUtilities" }
 compose-ui = { module = "org.jetbrains.compose.ui:ui", version.ref = "composeMultiplatform" }
 # The common back dispatcher: Esc and the mouse back button on desktop, the edge swipe on iOS.
 navigationevent-compose = { module = "org.jetbrains.androidx.navigationevent:navigationevent-compose", version = "1.1.0" }
