@@ -965,12 +965,12 @@ edge-to-edge artwork palette, a permanent transport deck on the left and the exi
 viewport on the right. The inline pane and the dedicated lyric page share the renderer, the
 same media-scoped lyric and playback inputs, and the landscape-derived artwork backdrop. It
 uses Material Color Utilities' Celebi quantizer and Score to rank up to five cover seeds. Dark,
-muted HCT shades from those seeds form the background; the dominant cover hue supplies a single
-soft patch of light. It does not fill gaps with generated complementary colors. The light moves
-across the viewport in a 10-second loop only while playing on the visible route. With reduced
-motion the background stays still and palette changes snap. The dedicated lyric route keeps opted-in video covers above
-this palette once a frame is available; the inline pane does not start a second video or
-request lyrics separately.
+muted HCT shades form the background and five soft-edged patches. A cover with fewer seeds uses
+tonal variants of its dominant hue rather than generated complementary colors. The patches drift
+along independent, smoothly changing random paths only while playing on the visible route. With
+reduced motion the background stays still and palette changes snap. The dedicated lyric route
+keeps opted-in video covers above this palette once a frame is available; the inline pane does not
+start a second video or request lyrics separately.
 The lyrics shortcut pushes `PushedDest.FullLyric` → `AmllPlayerScreen` → `NativeAmllScreen`.
 Back returns from lyrics to Now Playing and from Now Playing to the app. Both are `focusOrPush` destinations that hide
 the mini player, rise over the tabs and cross-fade between each other (`isPlayerSurface` in

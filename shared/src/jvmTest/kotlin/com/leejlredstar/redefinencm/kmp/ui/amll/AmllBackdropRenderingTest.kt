@@ -37,7 +37,7 @@ class AmllBackdropRenderingTest {
         val scene = ImageComposeScene(width = 240, height = 400) {
             CompositionLocalProvider(LocalLifecycleOwner provides owner) {
                 MaterialTheme {
-                    AmllArtworkBackdrop(colors, playing, reducedMotion, Modifier.fillMaxSize())
+                    AmllArtworkBackdrop(colors, playing, reducedMotion, Modifier.fillMaxSize(), motionSeed = 4286)
                 }
             }
         }
@@ -60,7 +60,7 @@ class AmllBackdropRenderingTest {
             val initial = render(2)
             assertTrue(initial.all { it ushr 24 == 0xff })
             assertTrue(initial.distinct().size > 1)
-            val moved = render(156) // About a quarter of the real 10-second loop.
+            val moved = render(156) // About 2.5 seconds of playback.
             val visiblyChanged = initial.zip(moved).count { (before, after) ->
                 listOf(0, 8, 16).any { shift -> abs((before shr shift and 255) - (after shr shift and 255)) >= 12 }
             }

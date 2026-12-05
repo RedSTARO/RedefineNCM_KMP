@@ -28,13 +28,12 @@ internal data class AmllArtworkPalette(
 
 private val FloorTones = listOf(22, 19, 16, 17, 21)
 private const val FloorChroma = 15.0
-private const val LightChroma = 26.0
-private const val LightTone = 39
+private const val PatchChroma = 26.0
 
 private val NeutralArtwork = buildAmllArtworkPalette(emptyList())
 private val FallbackArtwork = NeutralArtwork.copy(
     hasArtwork = false,
-    backdrop = NeutralArtwork.backdrop.copy(light = Color.Transparent),
+    backdrop = NeutralArtwork.backdrop.copy(patches = List(AmllBackdropPatches.size) { Color.Transparent }),
 )
 
 internal fun amllArtworkPalette(seeds: List<Int>): AmllArtworkPalette =
@@ -45,14 +44,14 @@ private fun buildAmllArtworkPalette(seeds: List<Int>): AmllArtworkPalette {
     val dominant = source.firstOrNull()
     // These are backdrop shades, not UI roles. In particular, never use a generated tertiary
     // hue here: even a wholly blue cover can get a violet tertiary from SchemeContent.
-    // The other cover seeds tint the shadow subtly instead of competing as bright moving spots.
+    // A single-color cover gets separate patches of its own hue at different tones.
+    fun shade(index: Int, tone: Int, chroma: Double): Color =
+        (source.getOrNull(index) ?: dominant).backdropTone(tone, chroma)
     return AmllArtworkPalette(
         accent = seeds.firstOrNull()?.let { Color(it) },
         backdrop = AmllBackdropColors(
-            floor = FloorTones.mapIndexed { i, tone ->
-                (source.getOrNull(i) ?: dominant).backdropTone(tone, FloorChroma)
-            },
-            light = dominant.backdropTone(LightTone, LightChroma),
+            floor = FloorTones.mapIndexed { i, tone -> shade(i, tone, FloorChroma) },
+            patches = AmllBackdropPatches.mapIndexed { i, patch -> shade(i, patch.tone, PatchChroma) },
         ),
     )
 }

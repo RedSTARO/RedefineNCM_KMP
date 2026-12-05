@@ -8,9 +8,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
+import androidx.compose.runtime.LongState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -22,23 +23,24 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.graphics.drawscope.scale
-import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.lerp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import com.leejlredstar.redefinencm.kmp.ui.component.TransitionVisual
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
+import kotlin.random.Random
 
 @Immutable
-internal data class AmllBackdropColors(val floor: List<Color>, val light: Color) {
-    fun blendTo(to: AmllBackdropColors, fraction: Float): AmllBackdropColors = AmllBackdropColors(
-        floor = floor.zip(to.floor) { a, b -> blendAmllBackdropColor(a, b, fraction) },
-        light = blendAmllBackdropColor(light, to.light, fraction),
-    )
+internal data class AmllBackdropColors(val floor: List<Color>, val patches: List<Color>) {
+    fun blendTo(to: AmllBackdropColors, fraction: Float): AmllBackdropColors = when {
+        fraction <= 0f -> this
+        fraction >= 1f -> to
+        else -> AmllBackdropColors(
+            floor = floor.zip(to.floor) { a, b -> blendAmllBackdropColor(a, b, fraction) },
+            patches = patches.zip(to.patches) { a, b -> blendAmllBackdropColor(a, b, fraction) },
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -51,9 +53,10 @@ internal fun AmllArtworkBackdrop(
     outgoing: AmllBackdropColors? = null,
     incoming: AmllBackdropColors? = null,
     transition: TransitionVisual? = null,
+    motionSeed: Int = remember { Random.nextInt() },
 ) {
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val phase = rememberBackdropPhase(animate && !reducedMotion && lifecycleState.isAtLeast(Lifecycle.State.STARTED))
+    val elapsed = rememberBackdropTime(animate && !reducedMotion && lifecycleState.isAtLeast(Lifecycle.State.STARTED))
     val motion = MaterialTheme.motionScheme
     val fade = remember(motion) { motion.slowEffectsSpec<Float>() }
     val palette = remember { BackdropPaletteTransition(colors) }
@@ -65,27 +68,40 @@ internal fun AmllArtworkBackdrop(
         val from = if (blending) checkNotNull(outgoing) else if (reducedMotion) colors else palette.from
         val to = if (blending) checkNotNull(incoming) else if (reducedMotion) colors else palette.to
         val fraction = if (blending) checkNotNull(transition).weight else palette.fraction
-        val (floor, shade) = from.blendTo(to, fraction)
+        val (floor, shades) = from.blendTo(to, fraction)
         val background = Brush.linearGradient(floor, end = Offset(size.width, size.height))
-        val radius = (size.width * 0.56f).coerceAtLeast(1f)
-        val stretch = (size.height * 0.74f).coerceAtLeast(1f) / radius
-        val light = if (shade.alpha > 0f) Brush.radialGradient(
-            0f to shade,
-            0.45f to shade.copy(alpha = shade.alpha * 0.65f),
-            1f to shade.copy(alpha = 0f),
-            center = Offset.Zero,
-            radius = radius,
-        ) else null
+        val patches = AmllBackdropPatches.mapIndexedNotNull { index, spec ->
+            val shade = shades[index]
+            if (shade.alpha == 0f) return@mapIndexedNotNull null
+            val radius = (size.width * spec.radii.width).coerceAtLeast(1f)
+            DrawnBackdropPatch(
+                spec = spec,
+                seed = motionSeed + index,
+                radius = radius,
+                stretch = (size.height * spec.radii.height).coerceAtLeast(1f) / radius,
+                brush = Brush.radialGradient(
+                    0f to shade,
+                    0.42f to shade.copy(alpha = shade.alpha * 0.56f),
+                    0.75f to shade.copy(alpha = shade.alpha * 0.17f),
+                    1f to shade.copy(alpha = 0f),
+                    center = Offset.Zero,
+                    radius = radius,
+                ),
+            )
+        }.asReversed() // Keep the dominant cover color above the quieter patches where they overlap.
         onDrawBehind {
             drawRect(background)
-            if (light != null) {
-                // Keep the light inside the frame rather than moving the tails of several
-                // offscreen washes. Only a canvas transform changes on animation frames.
-                val center = amllBackdropLightCenter(phase.value, size)
+            if (patches.isNotEmpty()) {
+                // The clock invalidates only drawing. Each patch keeps its cached brush while it drifts.
+                val time = elapsed.longValue
                 clipRect {
-                    translate(center.x, center.y) {
-                        scale(scaleX = 1f, scaleY = stretch, pivot = Offset.Zero) {
-                            drawCircle(light, radius, center = Offset.Zero)
+                    for (patch in patches) {
+                        val center = patch.spec.centerAt(time, patch.seed)
+                        withTransform({
+                            translate(center.x * size.width, center.y * size.height)
+                            scale(scaleX = 1f, scaleY = patch.stretch, pivot = Offset.Zero)
+                        }) {
+                            drawCircle(patch.brush, patch.radius, center = Offset.Zero)
                         }
                     }
                 }
@@ -124,36 +140,27 @@ internal fun blendAmllBackdropColor(from: Color, to: Color, fraction: Float): Co
     else -> lerp(from, to, fraction)
 }
 
-// The ambient orbit is app motion, not a Material transition token. Palette changes above
-// still use the theme's slow effects spring.
-private const val BackdropCycleNanos = 10_000_000_000f
+private data class DrawnBackdropPatch(
+    val spec: AmllBackdropPatch,
+    val seed: Int,
+    val radius: Float,
+    val stretch: Float,
+    val brush: Brush,
+)
 
+// The decorative drift uses app timing; palette changes still use the theme's effects spring.
 @Composable
-private fun rememberBackdropPhase(animate: Boolean): State<Float> {
-    val phase = remember { mutableFloatStateOf(0f) }
+private fun rememberBackdropTime(animate: Boolean): LongState {
+    val elapsed = remember { mutableLongStateOf(0L) }
     LaunchedEffect(animate) {
         if (!animate) return@LaunchedEffect
         var previous = withFrameNanos { it }
         while (true) {
             withFrameNanos { now ->
-                phase.floatValue = advanceAmllBackdropPhase(phase.floatValue, now - previous)
+                elapsed.longValue = advanceAmllBackdropTime(elapsed.longValue, now - previous)
                 previous = now
             }
         }
     }
-    return phase
-}
-
-internal fun advanceAmllBackdropPhase(phase: Float, frameDeltaNanos: Long): Float {
-    // A stalled UI or hidden browser tab should not jump the colors on return.
-    val elapsed = frameDeltaNanos.coerceIn(0L, 64_000_000L)
-    return (phase + elapsed / BackdropCycleNanos) % 1f
-}
-
-internal fun amllBackdropLightCenter(cycle: Float, size: Size): Offset {
-    val angle = 2 * PI * cycle
-    return Offset(
-        x = size.width * (0.5f - 0.30f * cos(angle).toFloat()),
-        y = size.height * (0.5f + 0.22f * sin(angle).toFloat()),
-    )
+    return elapsed
 }

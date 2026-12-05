@@ -1,6 +1,5 @@
 package com.leejlredstar.redefinencm.kmp.ui.amll
 
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
@@ -26,34 +25,39 @@ class AmllArtworkBackdropTest {
         assertEquals(Color(blue), palette.accent)
         // A CONTENT scheme's tertiary for this cover is violet; all of our shades keep the
         // sampled blue hue, with less chroma at the same hue rather than a new accent color.
-        for (shade in palette.backdrop.floor + palette.backdrop.light) {
+        assertEquals(5, palette.backdrop.patches.distinct().size)
+        for (shade in palette.backdrop.floor + palette.backdrop.patches) {
             val hct = Hct.fromInt(shade.toArgb())
             assertTrue(abs(hct.hue - source.hue) < 8.0, "Unexpected hue ${hct.hue}")
             assertTrue(hct.chroma < source.chroma)
         }
-        assertEquals(Color(TonalPalette.fromHueAndChroma(source.hue, 26.0).tone(39)), palette.backdrop.light)
+        assertEquals(Color(TonalPalette.fromHueAndChroma(source.hue, 26.0).tone(39)), palette.backdrop.patches.first())
     }
 
     @Test
-    fun additionalCoverColorsTintTheFloorWithoutChangingTheMovingLight() {
+    fun eachAdditionalCoverColorSuppliesAMovingPatch() {
         val colors = listOf(Color.Blue, Color.Yellow, Color.Green, Color.Magenta, Color.Cyan)
         val one = amllArtworkPalette(listOf(colors.first().toArgb())).backdrop
         val expanded = amllArtworkPalette(colors.map { it.toArgb() }).backdrop
-        assertEquals(one.light, expanded.light)
-        assertEquals(one.floor.first(), expanded.floor.first())
-        assertEquals(5, expanded.floor.size)
-        for (i in 1..4) assertTrue(one.floor[i] != expanded.floor[i])
+        assertEquals(one.patches.first(), expanded.patches.first())
+        assertEquals(5, expanded.patches.size)
+        for (i in colors.indices) {
+            val source = Hct.fromInt(colors[i].toArgb())
+            val rendered = Hct.fromInt(expanded.patches[i].toArgb())
+            val hueGap = abs(source.hue - rendered.hue)
+            assertTrue(minOf(hueGap, 360.0 - hueGap) < 8.0, "Patch $i changed the cover hue")
+        }
     }
 
     @Test
     fun emptySeedListStaysNeutralAndHasTonalContrastForMovement() {
         val neutral = amllArtworkPalette(emptyList())
         assertNull(neutral.accent)
-        for (color in neutral.backdrop.floor + neutral.backdrop.light) {
+        for (color in neutral.backdrop.floor + neutral.backdrop.patches) {
             assertEquals(color.red, color.green)
             assertEquals(color.green, color.blue)
         }
-        assertTrue(neutral.backdrop.light.luminance() > neutral.backdrop.floor.maxOf { it.luminance() } * 2)
+        assertTrue(neutral.backdrop.patches.minOf { it.luminance() } > neutral.backdrop.floor.maxOf { it.luminance() } * 2)
     }
 
     @Test
@@ -63,10 +67,13 @@ class AmllArtworkBackdropTest {
             amllArtworkPalette(List(5) { colors[(start + it) % colors.size].toArgb() }).backdrop
         } + amllArtworkPalette(emptyList()).backdrop
         for (from in plans) for (to in plans) for (fraction in listOf(0f, 0.25f, 0.5f, 0.75f, 1f)) {
-            val (floor, light) = from.blendTo(to, fraction)
+            val (floor, patches) = from.blendTo(to, fraction)
             for (base in floor) for (alpha in listOf(0f, 0.25f, 0.5f, 0.75f, 1f)) {
-                val fill = light.copy(alpha = alpha).compositeOver(base)
-                assertTrue(contrastRatio(Color.White.copy(alpha = 0.78f), fill) >= 4.5f, "Unreadable over $fill")
+                var fill = base
+                for (patch in patches.asReversed()) {
+                    fill = patch.copy(alpha = alpha).compositeOver(fill)
+                    assertTrue(contrastRatio(Color.White.copy(alpha = 0.78f), fill) >= 4.5f, "Unreadable over $fill")
+                }
             }
         }
     }
@@ -78,27 +85,42 @@ class AmllArtworkBackdropTest {
     }
 
     @Test
-    fun motionReachesAQuarterCycleInTwoAndAHalfSecondsWithoutJumpingOverStalls() {
-        var phase = 0f
-        repeat(100) { phase = advanceAmllBackdropPhase(phase, frameDeltaNanos = 25_000_000L) }
-        assertEquals(0.25f, phase, 0.00001f)
-        assertEquals(phase, advanceAmllBackdropPhase(phase, frameDeltaNanos = -1L))
-        assertEquals(phase + 0.0064f, advanceAmllBackdropPhase(phase, frameDeltaNanos = 20_000_000_000L))
-        assertEquals(0.002f, advanceAmllBackdropPhase(0.998f, frameDeltaNanos = 40_000_000L), 0.00001f)
+    fun elapsedPlaybackTimeDoesNotLoopOrJumpOverStalls() {
+        var elapsed = 0L
+        repeat(500) { elapsed = advanceAmllBackdropTime(elapsed, frameDeltaNanos = 25_000_000L) }
+        assertEquals(12_500_000_000L, elapsed)
+        assertEquals(elapsed, advanceAmllBackdropTime(elapsed, frameDeltaNanos = -1L))
+        assertEquals(elapsed + 64_000_000L, advanceAmllBackdropTime(elapsed, frameDeltaNanos = 20_000_000_000L))
     }
 
     @Test
-    fun lightMakesAVisiblePassWithinTheViewportAndLoopsSeamlessly() {
-        for (size in listOf(Size(1200f, 600f), Size(400f, 900f))) {
-            val start = amllBackdropLightCenter(0f, size)
-            val end = amllBackdropLightCenter(1f, size)
-            assertEquals(start.x, end.x, 0.001f)
-            assertEquals(start.y, end.y, 0.001f)
-            assertTrue(amllBackdropLightCenter(0.5f, size).x - start.x >= size.width * 0.5f)
-            for (step in 0..20) {
-                val point = amllBackdropLightCenter(step / 20f, size)
-                assertTrue(point.x in (size.width * 0.19f)..(size.width * 0.81f))
-                assertTrue(point.y in (size.height * 0.27f)..(size.height * 0.73f))
+    fun patchesDriftIndependentlyWithoutReturningToTheOldTenSecondLoop() {
+        val start = AmllBackdropPatches.mapIndexed { index, patch -> patch.centerAt(0L, 4286 + index) }
+        val later = AmllBackdropPatches.mapIndexed { index, patch -> patch.centerAt(10_000_000_000L, 4286 + index) }
+        val offsets = start.zip(later) { a, b -> b - a }
+        assertEquals(5, offsets.distinct().size)
+        assertTrue(offsets.all { it.getDistance() > 0.03f })
+        for (patch in AmllBackdropPatches) {
+            assertTrue((patch.centerAt(0L, 4286) - patch.centerAt(0L, 8221)).getDistance() > 0.03f)
+        }
+    }
+
+    @Test
+    fun splinesStayOnScreenAndTurnWithoutAJumpInPositionOrVelocity() {
+        val step = 1_000_000L
+        for ((index, patch) in AmllBackdropPatches.withIndex()) {
+            val seed = 4286 + index
+            for (knot in 1..20) {
+                val time = knot * patch.segmentNanos
+                val a = patch.centerAt(time - step, seed)
+                val b = patch.centerAt(time, seed)
+                val c = patch.centerAt(time + step, seed)
+                assertTrue((b - a).getDistance() < 0.001f)
+                assertTrue((c - b * 2f + a).getDistance() < 0.00001f)
+            }
+            for (tick in 0..200) {
+                val center = patch.centerAt(tick * 200_000_000L, seed)
+                assertTrue(center.x in 0.059f..0.941f && center.y in 0.059f..0.941f)
             }
         }
     }
