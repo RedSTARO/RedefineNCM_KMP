@@ -173,12 +173,7 @@ fun NativeAmllScreen(
                 val untimedLyrics = untimedLyricLines.isNotEmpty()
                 val hasLyrics = untimedLyrics || (document.lines.isNotEmpty() && metadata != null)
                 val statusBarOverlap = if (safeInsets != null && hasLyrics) {
-                    val topObstructions = WindowInsets.displayCutout.union(WindowInsets.captionBar).union(WindowInsets.waterfall)
-                    amllStatusBarOverlap(
-                        safeTop = safeInsets.getTop(density),
-                        statusBarTop = WindowInsets.statusBars.getTop(density),
-                        obstructedTop = topObstructions.getTop(density),
-                    )
+                    amllStatusBarOverlap(safeInsets.getTop(density), density)
                 } else {
                     0
                 }
@@ -309,6 +304,16 @@ fun NativeAmllScreen(
             }
         }
     }
+}
+
+@Composable
+internal fun amllStatusBarOverlap(safeTop: Int, density: Density): Int {
+    val topObstructions = WindowInsets.displayCutout.union(WindowInsets.captionBar).union(WindowInsets.waterfall)
+    return amllStatusBarOverlap(
+        safeTop = safeTop,
+        statusBarTop = WindowInsets.statusBars.getTop(density),
+        obstructedTop = topObstructions.getTop(density),
+    )
 }
 
 /** Unreserve only the transparent status bar, not a taller inset or physical obstruction. */

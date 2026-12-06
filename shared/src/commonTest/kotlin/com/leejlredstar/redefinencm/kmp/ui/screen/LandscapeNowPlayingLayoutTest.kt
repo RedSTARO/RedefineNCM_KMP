@@ -23,6 +23,7 @@ class LandscapeNowPlayingLayoutTest {
         assertEquals(495, panes.lyrics.left)
         assertEquals(979, panes.lyrics.right)
         assertEquals(20, panes.lyrics.left - panes.deck.right)
+        assertEquals(IntRect(16, 0, 64, 48), panes.collapse)
         val width = landscapeDeckWidth(panes.deck.width.dp, 768.dp).value
         assertEquals(361f, width, 1f)
     }
@@ -49,6 +50,7 @@ class LandscapeNowPlayingLayoutTest {
         val book = fold(IntRect(483, 0, 501, 600), true)
         val both = assertNotNull(landscapePlayerPanes(view, density, book, wideWindow = true))
         assertEquals(483, both.deck.right)
+        assertEquals(IntRect(16, 0, 64, 48), both.collapse)
         assertTrue(both.lyrics.left >= 501)
         val narrowBook = fold(IntRect(770, 0, 790, 600), true)
         val tabletop = fold(IntRect(0, 290, 1_000, 310), false)

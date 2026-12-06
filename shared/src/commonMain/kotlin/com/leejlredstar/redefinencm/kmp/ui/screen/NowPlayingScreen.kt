@@ -134,6 +134,8 @@ import com.leejlredstar.redefinencm.kmp.ui.adaptive.LocalWindowFold
 import com.leejlredstar.redefinencm.kmp.ui.amll.AmllArtworkBackdrop
 import com.leejlredstar.redefinencm.kmp.ui.amll.AmllArtworkSelection
 import com.leejlredstar.redefinencm.kmp.ui.amll.LandscapeNowPlayingLyrics
+import com.leejlredstar.redefinencm.kmp.ui.amll.amllLyricViewport
+import com.leejlredstar.redefinencm.kmp.ui.amll.amllStatusBarOverlap
 import com.leejlredstar.redefinencm.kmp.ui.amll.rememberAmllArtworkPalette
 import com.leejlredstar.redefinencm.kmp.ui.amll.rememberAmllBackdropBpm
 import com.leejlredstar.redefinencm.kmp.ui.amll.rememberDisplayedAmllPalette
@@ -250,7 +252,8 @@ fun NowPlayingScreen(
             (constraints.maxHeight - safeInsets.getBottom(density)).coerceAtLeast(top),
         )
         val full = IntRect(0, 0, safePane.width, safePane.height)
-        val fold = LocalWindowFold.current.takeIf { android }?.let { PlaybackFold(it, IntOffset(left, top)) }
+        val safeOrigin = IntOffset(left, top)
+        val fold = LocalWindowFold.current.takeIf { android }?.let { PlaybackFold(it, safeOrigin) }
         val landscape = landscapePlayerPanes(full, density, fold, wideWindow)
         val (artPane, controlPane) = nowPlayingPanes(full, density, fold, wideWindow)
         val layout = nowPlayingReflowLayout(full, artPane, controlPane, density)
@@ -304,7 +307,7 @@ fun NowPlayingScreen(
                 if (volume <= 0.001f && outputVolume > 0.001f) previousVolume = outputVolume
                 player.setVolume(volume)
             }
-            // Background covers the window; only the deck and lyric column take the safe insets.
+            // The backdrop spans the window. Only the lyrics can extend past the safe panes.
             val playingBackdrop = isActive && nowPlaying.isPlaying
             AmllArtworkBackdrop(
                 colors = backdropArtwork.backdrop,
@@ -319,65 +322,69 @@ fun NowPlayingScreen(
                     enabled = playingBackdrop && !reducedMotion && loadedPalette?.hasArtwork != false,
                 ),
             )
-            Box(Modifier.inPlaybackPane(safePane)) {
-                LandscapeNowPlayingLayout(
-                    panes = landscape,
-                    onBack = onBack,
-                    onOpenLyrics = onOpenLyrics,
-                    onOpenQueue = onQueue,
-                    hasMedia = nowPlaying.hasMedia,
-                    artwork = { modifier ->
-                        NowPlayingArtwork(
-                            media = deckMedia,
-                            isPlaying = nowPlaying.isPlaying,
-                            visual = visual,
-                            palette = darkPalette,
-                            reducedMotion = reducedMotion,
-                            onArtworkLoaded = extractAccent,
-                            onIncomingArtworkLoaded = incomingAccent.extract,
-                            onOpenLyrics = onOpenLyrics,
-                            modifier = modifier.reflowScale(reflow, start = 0.92f),
-                            landscape = true,
-                            fallbackArtworkUri = fallback,
-                        )
-                    },
-                    controls = { scale, short, thumbnail ->
-                        LandscapeTrackControls(
-                            state = nowPlaying,
-                            scale = scale,
-                            short = short,
-                            onSeek = { position -> if (player.currentMedia.value?.id == media?.id) player.seekTo(position) },
-                            onPrevious = player::seekToPrevious,
-                            onPlayPause = player::togglePlayPause,
-                            onNext = player::seekToNext,
-                            onShuffle = viewModel::onShuffleClick,
-                            onFavorite = viewModel::onFavClick,
-                            onDetails = onDetails,
-                            onComments = sheets::openComments,
-                            thumbnail = thumbnail,
-                            title = { textScale, modifier ->
-                                LandscapeTrackTitle(deckMedia, reducedMotion, textScale, modifier)
-                            },
-                        )
-                    },
-                    volume = { LandscapeVolumeRow(outputVolume, changeVolume, it) },
-                    mute = {
-                        LandscapeMuteButton(outputVolume) {
-                            changeVolume(if (outputVolume <= 0.001f) previousVolume else 0f)
-                        }
-                    },
-                    lyrics = { modifier ->
-                        LandscapeNowPlayingLyrics(
-                            viewModel = viewModel,
-                            mediaId = media?.id,
-                            androidPresentation = android,
-                            reducedMotion = reducedMotion,
-                            palette = darkPalette,
-                            modifier = modifier,
-                        )
-                    },
-                )
-            }
+            val statusBarOverlap = if (android) amllStatusBarOverlap(top, density) else 0
+            val lyricViewport = amllLyricViewport(landscape.lyrics, statusBarOverlap, fold)
+            LandscapeNowPlayingLayout(
+                panes = landscape,
+                safeOrigin = safeOrigin,
+                lyricViewport = lyricViewport,
+                onBack = onBack,
+                onOpenLyrics = onOpenLyrics,
+                onOpenQueue = onQueue,
+                hasMedia = nowPlaying.hasMedia,
+                palette = darkPalette,
+                artwork = { modifier ->
+                    NowPlayingArtwork(
+                        media = deckMedia,
+                        isPlaying = nowPlaying.isPlaying,
+                        visual = visual,
+                        palette = darkPalette,
+                        reducedMotion = reducedMotion,
+                        onArtworkLoaded = extractAccent,
+                        onIncomingArtworkLoaded = incomingAccent.extract,
+                        onOpenLyrics = onOpenLyrics,
+                        modifier = modifier.reflowScale(reflow, start = 0.92f),
+                        landscape = true,
+                        fallbackArtworkUri = fallback,
+                    )
+                },
+                controls = { scale, short, thumbnail ->
+                    LandscapeTrackControls(
+                        state = nowPlaying,
+                        scale = scale,
+                        short = short,
+                        onSeek = { position -> if (player.currentMedia.value?.id == media?.id) player.seekTo(position) },
+                        onPrevious = player::seekToPrevious,
+                        onPlayPause = player::togglePlayPause,
+                        onNext = player::seekToNext,
+                        onShuffle = viewModel::onShuffleClick,
+                        onFavorite = viewModel::onFavClick,
+                        onDetails = onDetails,
+                        onComments = sheets::openComments,
+                        thumbnail = thumbnail,
+                        title = { textScale, modifier ->
+                            LandscapeTrackTitle(deckMedia, reducedMotion, textScale, modifier)
+                        },
+                    )
+                },
+                volume = { LandscapeVolumeRow(outputVolume, changeVolume, it) },
+                mute = {
+                    LandscapeMuteButton(outputVolume) {
+                        changeVolume(if (outputVolume <= 0.001f) previousVolume else 0f)
+                    }
+                },
+                lyrics = { topOverlap, modifier ->
+                    LandscapeNowPlayingLyrics(
+                        viewModel = viewModel,
+                        mediaId = media?.id,
+                        androidPresentation = android,
+                        reducedMotion = reducedMotion,
+                        palette = darkPalette,
+                        topOverlap = topOverlap,
+                        modifier = modifier,
+                    )
+                },
+            )
         } else {
             DeclareSystemBarBackground(dark = palette.pageStart.luminance() < 0.5f)
             Box(Modifier.matchParentSize().drawWithCache {
@@ -743,23 +750,7 @@ private fun NowPlayingTopBar(
             .padding(top = if (tight) 0.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        FilledTonalIconButton(
-            onClick = onBack,
-            shapes = IconButtonDefaults.shapes(),
-            modifier = Modifier
-                .then(if (tight) Modifier.size(48.dp) else Modifier.size(IconButtonDefaults.mediumContainerSize()))
-                .semantics { contentDescription = strings.collapsePlayer },
-            colors = IconButtonDefaults.filledTonalIconButtonColors(
-                containerColor = palette.quietContainer,
-                contentColor = palette.onQuietContainer,
-            ),
-        ) {
-            Icon(
-                imageVector = AppIcons.KeyboardArrowDown,
-                contentDescription = null,
-                modifier = Modifier.size(IconButtonDefaults.mediumIconSize),
-            )
-        }
+        CollapsePlayerButton(onClick = onBack, palette = palette, tight = tight)
         Column(
             modifier = Modifier.weight(1f),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -796,6 +787,38 @@ private fun NowPlayingTopBar(
         ) {
             Icon(imageVector = AppIcons.Info, contentDescription = strings.songDetails)
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun CollapsePlayerButton(
+    onClick: () -> Unit,
+    palette: ContentAccentPalette,
+    tight: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val buttonSize = if (tight) {
+        Modifier.size(ExpressiveLayout.MinimumTouchTarget)
+    } else {
+        Modifier.size(IconButtonDefaults.mediumContainerSize())
+    }
+    FilledTonalIconButton(
+        onClick = onClick,
+        shapes = IconButtonDefaults.shapes(),
+        modifier = modifier
+            .then(buttonSize)
+            .semantics { contentDescription = strings.collapsePlayer },
+        colors = IconButtonDefaults.filledTonalIconButtonColors(
+            containerColor = palette.quietContainer,
+            contentColor = palette.onQuietContainer,
+        ),
+    ) {
+        Icon(
+            imageVector = AppIcons.KeyboardArrowDown,
+            contentDescription = null,
+            modifier = Modifier.size(IconButtonDefaults.mediumIconSize),
+        )
     }
 }
 

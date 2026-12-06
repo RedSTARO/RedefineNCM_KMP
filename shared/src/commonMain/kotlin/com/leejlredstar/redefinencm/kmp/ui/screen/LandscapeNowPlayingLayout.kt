@@ -32,11 +32,10 @@ internal fun landscapePlayerPanes(
         val (left, right) = split
         if (left.right > right.left || left.width.toDp() < 276.dp || right.width.toDp() < 252.dp) return null
         val gutter = 16.dp.roundToPx()
-        val handleWidth = ExpressiveLayout.MinimumTouchTarget.roundToPx()
         LandscapePlayerPanes(
             deck = left.copy(left = left.left + gutter),
             lyrics = right.copy(left = right.left + gutter, right = right.right - gutter),
-            collapse = left.copy(left = left.right - handleWidth),
+            collapse = collapseButtonBounds(left),
         )
     } else {
         // Limit the canvas on very wide desktops; the two columns should not drift apart as
@@ -52,9 +51,15 @@ internal fun landscapePlayerPanes(
         LandscapePlayerPanes(
             deck = IntRect(deckStart, full.top, lyricStart - 20.dp.roundToPx(), full.bottom),
             lyrics = IntRect(lyricStart, full.top, lyricEnd, full.bottom),
-            collapse = full,
+            collapse = collapseButtonBounds(full),
         )
     }
+}
+
+private fun Density.collapseButtonBounds(pane: IntRect): IntRect {
+    val left = pane.left + ExpressiveLayout.PageHorizontalPadding.roundToPx()
+    val size = ExpressiveLayout.MinimumTouchTarget.roundToPx()
+    return IntRect(left, pane.top, left + size, pane.top + size)
 }
 
 internal fun landscapeDeckWidth(available: Dp, height: Dp): Dp =

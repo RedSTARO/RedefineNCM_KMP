@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -14,6 +15,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.leejlredstar.amll.compose.calculateAmllLyricVisualParameters
 import com.leejlredstar.redefinencm.kmp.lyric.LyricStateOverlay
@@ -29,6 +31,7 @@ internal fun LandscapeNowPlayingLyrics(
     androidPresentation: Boolean,
     reducedMotion: Boolean,
     palette: ContentAccentPalette,
+    topOverlap: Dp,
     modifier: Modifier = Modifier,
 ) {
     val (state, document, untimedLines) = rememberPlaybackLyrics(viewModel, mediaId)
@@ -38,7 +41,10 @@ internal fun LandscapeNowPlayingLyrics(
                 UntimedLyrics(
                     lines = untimedLines,
                     palette = palette,
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                    // Start below the system icons, but let the lines scroll behind them.
+                    contentPadding = PaddingValues(
+                        start = 20.dp, top = 12.dp + topOverlap, end = 20.dp, bottom = 12.dp,
+                    ),
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -63,15 +69,21 @@ internal fun LandscapeNowPlayingLyrics(
             }
             else -> {
                 val restoreState by viewModel.playerStatusRestoreState.collectAsState()
-                Box(Modifier.align(Alignment.Center).fillMaxWidth().verticalScroll(rememberScrollState())) {
-                    LyricStateOverlay(
-                        state = state,
-                        hasMedia = mediaId != null,
-                        isPlayerRestoring = restoreState is PlayerStatusRestoreState.Loading,
-                        onRetry = {
-                            if (mediaId != null && viewModel.currentMedia.value?.id == mediaId) viewModel.retryLyrics()
-                        },
-                    )
+                // The empty/loading/error UI is not scrollable lyric content; keep it below the bar.
+                Box(
+                    Modifier.fillMaxSize().padding(top = topOverlap),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                        LyricStateOverlay(
+                            state = state,
+                            hasMedia = mediaId != null,
+                            isPlayerRestoring = restoreState is PlayerStatusRestoreState.Loading,
+                            onRetry = {
+                                if (mediaId != null && viewModel.currentMedia.value?.id == mediaId) viewModel.retryLyrics()
+                            },
+                        )
+                    }
                 }
             }
         }

@@ -43,12 +43,15 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -61,6 +64,7 @@ import com.leejlredstar.redefinencm.kmp.ui.component.inPlaybackPane
 import com.leejlredstar.redefinencm.kmp.ui.component.rememberSeekDragState
 import com.leejlredstar.redefinencm.kmp.ui.icon.AppIcons
 import com.leejlredstar.redefinencm.kmp.ui.icon.LandscapePlayerIcons
+import com.leejlredstar.redefinencm.kmp.ui.theme.ContentAccentPalette
 
 private val PlayerWhite = Color.White
 private val SecondaryWhite = Color.White.copy(alpha = 0.78f)
@@ -71,24 +75,28 @@ private val LandscapeThumbnailSize = 68.dp
 @Composable
 internal fun LandscapeNowPlayingLayout(
     panes: LandscapePlayerPanes,
+    safeOrigin: IntOffset,
+    lyricViewport: IntRect,
     onBack: () -> Unit,
     onOpenLyrics: () -> Unit,
     onOpenQueue: () -> Unit,
     hasMedia: Boolean,
+    palette: ContentAccentPalette,
     artwork: @Composable (Modifier) -> Unit,
     controls: @Composable (scale: Float, compact: Boolean, thumbnail: (@Composable () -> Unit)?) -> Unit,
     volume: @Composable (Modifier) -> Unit,
     mute: @Composable () -> Unit,
-    lyrics: @Composable (Modifier) -> Unit,
+    lyrics: @Composable (topOverlap: Dp, modifier: Modifier) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(modifier.fillMaxSize()) {
-        BoxWithConstraints(Modifier.inPlaybackPane(panes.deck)) {
+        BoxWithConstraints(Modifier.inPlaybackPane(panes.deck.translate(safeOrigin))) {
             val height = maxHeight
             val compact = height < 430.dp
             val shallow = height < 320.dp
             val scale = (height.value / 768f).coerceIn(0.78f, 1.15f)
-            val top = (height * 0.10f).coerceIn(12.dp, 92.dp)
+            // Reserve the top-left arrow's height, including above short-window thumbnails.
+            val top = (height * 0.10f).coerceIn(PlayerButtonSize, 92.dp)
             val bottom = (height * 0.025f).coerceIn(4.dp, 24.dp)
             val deckWidth = landscapeDeckWidth(maxWidth, height)
             val footer = PlayerButtonSize
@@ -133,9 +141,14 @@ internal fun LandscapeNowPlayingLayout(
                 if (compact) volume(Modifier.fillMaxWidth()) else mute()
             }
         }
-        BoxWithConstraints(Modifier.inPlaybackPane(panes.lyrics)) {
-            val bottom = (maxHeight * 0.025f).coerceIn(4.dp, 24.dp)
-            lyrics(Modifier.fillMaxSize().padding(bottom = bottom + PlayerButtonSize))
+        val density = LocalDensity.current
+        val lyricPaneHeight = with(density) { panes.lyrics.height.toDp() }
+        val bottom = (lyricPaneHeight * 0.025f).coerceIn(4.dp, 24.dp)
+        val topOverlap = with(density) { (panes.lyrics.top - lyricViewport.top).toDp() }
+        // Place the expanded viewport in the full window, not inside a clipped safe-area parent.
+        lyrics(topOverlap, Modifier.inPlaybackPane(lyricViewport.translate(safeOrigin))
+            .padding(bottom = bottom + PlayerButtonSize))
+        Box(Modifier.inPlaybackPane(panes.lyrics.translate(safeOrigin))) {
             Row(Modifier.align(Alignment.BottomEnd).padding(bottom = bottom)) {
                 LandscapeIconButton(
                     icon = LandscapePlayerIcons.Lyrics,
@@ -155,16 +168,12 @@ internal fun LandscapeNowPlayingLayout(
                 )
             }
         }
-        Box(Modifier.inPlaybackPane(panes.collapse)) {
-            IconButton(
-                onClick = onBack,
-                modifier = Modifier.align(Alignment.TopCenter).size(PlayerButtonSize)
-                    .semantics { contentDescription = strings.collapsePlayer },
-                colors = landscapeButtonColors(SecondaryWhite),
-            ) {
-                Icon(LandscapePlayerIcons.More, null, Modifier.size(16.dp))
-            }
-        }
+        CollapsePlayerButton(
+            onClick = onBack,
+            palette = palette,
+            tight = true,
+            modifier = Modifier.inPlaybackPane(panes.collapse.translate(safeOrigin)),
+        )
     }
 }
 
