@@ -3,6 +3,8 @@ package com.leejlredstar.redefinencm.kmp.ui.amll
 import com.leejlredstar.amll.compose.lyric.LyricParser
 import com.leejlredstar.redefinencm.kmp.i18n.UiText
 import com.leejlredstar.redefinencm.kmp.lyric.LyricCapabilityLevel
+import com.leejlredstar.redefinencm.kmp.lyric.LyricQuery
+import com.leejlredstar.redefinencm.kmp.lyric.backendLyricDocument
 import com.leejlredstar.redefinencm.kmp.viewmodel.LyricUiState
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -64,12 +66,12 @@ class PlaybackLyricsTest {
                         LyricParser.Word(2_000L, 2_200L, "lead "),
                         LyricParser.Word(2_200L, 2_400L, "vocal"),
                     ),
+                    translatedLyric = "translation",
+                    romanLyric = "romanization",
                 ),
                 wordLine(2_050L, 2_450L, "harmony", isBackground = true),
                 wordLine(5_000L, 5_400L, "chorus"),
             ),
-            translatedLrc = "[00:02.00]translation",
-            romanLrc = "[00:02.00]romanization",
             showTranslated = true,
             showRoman = true,
         )
@@ -92,7 +94,38 @@ class PlaybackLyricsTest {
     }
 
     @Test
-    fun ttmlDoesNotReattachLossyLrcProjectionToConcurrentVocals() {
+    fun neteaseColonTimedLinesReachTheViewportWithCorrectSupplements() {
+        val track = "3313253205"
+        val parsed = assertNotNull(backendLyricDocument(
+            query = LyricQuery(songId = track.toLong(), durationMs = 141_871L),
+            lrcText = "[00:07:60]first\n[00:12:29]second\n[02:12:05]last",
+            yrcText = "",
+            // The old viewport's dot-only matcher would override the exact colon match with
+            // this nearby dotted translation.
+            translatedText = "[00:07.100]nearby translation\n[00:07:60]exact translation",
+            romanText = "[00:07.600]reading",
+        ))
+        val document = PlaybackLyricInputs(
+            currentMediaId = track,
+            lyricMediaId = track,
+            state = LyricUiState.Content(parsed.lines.size, parsed.capabilityLevel),
+            lyricMap = LyricParser.toLineLyricMap(parsed.lines),
+            wordLines = parsed.lines,
+            showTranslated = true,
+            showRoman = true,
+        ).forMedia(track).document
+
+        val first = document.groups[document.activeGroupIndexAt(9_000L)].mainLine
+        assertEquals("first", first.mainText)
+        assertEquals(7_600L, first.sourceStartTimeMs)
+        assertEquals("exact translation", first.translatedText)
+        assertEquals("reading", first.romanText)
+        assertEquals(1, document.activeGroupIndexAt(13_000L))
+        assertEquals(141_871L, document.groups.last().mainLine.endTimeMs)
+    }
+
+    @Test
+    fun ttmlRetainsSupplementsForConcurrentVocals() {
         val inputs = PlaybackLyricInputs(
             currentMediaId = "track",
             lyricMediaId = "track",
@@ -102,8 +135,6 @@ class PlaybackLyricsTest {
                 wordLine(2_000L, 3_000L, "backing", isBackground = true).copy(translatedLyric = "backing translation"),
                 wordLine(2_000L, 3_000L, "duet").copy(isDuet = true, romanLyric = "duet reading"),
             ),
-            translatedLrc = "[00:02.00]lead translation",
-            romanLrc = "[00:02.00]lead reading\n[00:02.00]duet reading",
             showTranslated = true,
             showRoman = true,
         )

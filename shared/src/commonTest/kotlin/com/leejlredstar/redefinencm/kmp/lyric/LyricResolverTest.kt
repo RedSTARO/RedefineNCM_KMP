@@ -659,6 +659,44 @@ class LyricResolverTest {
 
 
     @Test
+    fun neteaseBackendResolvesColonCentisecondsWithoutRewritingRawLyrics() = runTest {
+        // NetEase track 3313253205 (/lyric/new): JSON credits then colon-centisecond LRC.
+        val lrc = """
+            {"t":0,"c":[{"tx":"credit"}]}
+            [00:07:60]first
+            [00:12:29]second
+            [01:00:05]later
+            [02:12:05]last
+        """.trimIndent()
+        val translation = "[00:07:60]translated first\n[01:00:05]translated later"
+        val romanization = "[00:07.600]reading first\n[01:00:05]reading later"
+        val provider = BackendLyricProvider(
+            lyricFlow = {
+                flowOf(
+                    Lyric(
+                        lrc = LyricLrc(lyric = lrc),
+                        tlyric = LyricLrc(lyric = translation),
+                        romalrc = LyricLrc(lyric = romanization),
+                    ),
+                )
+            },
+        )
+        val query = LyricQuery(songId = 3_313_253_205L, durationMs = 141_871L)
+        val result = LyricResolver(listOf(provider)).resolveLatest(query, LyricSourceMode.BACKEND_ONLY)
+        val document = assertIs<LyricResolution.Found>(result).document
+
+        assertEquals(LyricCapabilityLevel.LINE_SYNCED, document.capabilityLevel)
+        assertEquals(listOf(7_600L, 12_290L, 60_050L, 132_050L), document.lines.map { it.startTimeMs })
+        assertEquals(listOf(12_290L, 60_050L, 132_050L, 141_871L), document.lines.map { it.endTimeMs })
+        assertEquals(141_871L, document.lines.last().words.single().endTimeMs)
+        assertEquals(listOf("translated first", "", "translated later", ""), document.lines.map { it.translatedLyric })
+        assertEquals(listOf("reading first", "", "reading later", ""), document.lines.map { it.romanLyric })
+        assertEquals(lrc, document.rawLineLyric)
+        assertEquals(translation, document.rawTranslatedLyric)
+        assertEquals(romanization, document.rawRomanLyric)
+    }
+
+    @Test
     fun backendLrcKeepsSameTimestampMainAndBackgroundLinesInSourceOrder() = runTest {
         val provider = BackendLyricProvider(
             lyricFlow = {

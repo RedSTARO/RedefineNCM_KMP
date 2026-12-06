@@ -902,6 +902,11 @@ entry remains displayable while a bounded refresh runs. Every target feeds the o
 the common `TtmlLyricParser`, whose event parser and AMLL conversion preserve the behavior of
 `@applemusic-like-lyrics/ttml` 1.0.1 for the shared Compose page, notifications, and other surfaces.
 
+NetEase LRC also accepts `MM:SS:cc`: `[00:07:60]` is 7.60 seconds, not eight minutes.
+Use that dialect for the primary LRC, translation and romanization from NetEase, including
+cached responses and local sidecars. The player renders the supplements already attached to
+the parsed lines; cache and sidecar writes keep the original text.
+
 ### Downloaded media sidecar contract
 
 Downloaded audio remains `<songId>.<extension>`. Lyrics use multi-segment sidecars beside it so

@@ -567,9 +567,8 @@ internal fun backendLyricDocument(
     val wordLines = normalizedYrcText
         ?.let { runCatching { LyricParser.parseYrc(it) }.getOrDefault(emptyList()) }
         .orEmpty()
-    val parsedLrcLines = normalizedLrcText
-        ?.let { runCatching { LyricParser.parseLrcLines(it) }.getOrDefault(emptyList()) }
-        .orEmpty()
+    val colonCentiseconds = query.isNetease
+    val parsedLrcLines = parseBackendLrc(normalizedLrcText.orEmpty(), colonCentiseconds)
         .withBoundedFinalLrcLine(query.durationMs)
     // A timed representation counts only with a primary timed line, as for TTML: lines that are
     // all background vocals, such as "[00:00.00](伴奏)", would otherwise stop the search for a
@@ -602,6 +601,7 @@ internal fun backendLyricDocument(
     val lines = baseLines.attachSupplements(
         translations = normalizedTranslatedText,
         romanizations = normalizedRomanText,
+        colonCentiseconds = colonCentiseconds,
     )
     return LyricDocument(
         source = LyricSource.NCM_BACKEND,
@@ -673,9 +673,10 @@ private fun List<LyricParser.WordLine>.withBoundedFinalLrcLine(
 private fun List<LyricParser.WordLine>.attachSupplements(
     translations: String,
     romanizations: String,
+    colonCentiseconds: Boolean,
 ): List<LyricParser.WordLine> {
-    val translationMap = parseSupplement(translations)
-    val romanMap = parseSupplement(romanizations)
+    val translationMap = parseSupplement(translations, colonCentiseconds)
+    val romanMap = parseSupplement(romanizations, colonCentiseconds)
     return map { line ->
         line.copy(
             translatedLyric = translationMap.nearest(line.startTimeMs),
@@ -684,9 +685,12 @@ private fun List<LyricParser.WordLine>.attachSupplements(
     }
 }
 
-private fun parseSupplement(text: String): List<Pair<Long, String>> =
-    runCatching { LyricParser.parse(text) }
-        .getOrDefault(linkedMapOf())
+private fun parseBackendLrc(text: String, colonCentiseconds: Boolean): List<LyricParser.WordLine> =
+    if (text.isBlank()) emptyList()
+    else runCatching { LyricParser.parseLrcLines(text, colonCentiseconds) }.getOrDefault(emptyList())
+
+private fun parseSupplement(text: String, colonCentiseconds: Boolean): List<Pair<Long, String>> =
+    LyricParser.toLineLyricMap(parseBackendLrc(text, colonCentiseconds))
         .mapNotNull { (time, value) ->
             val key = time ?: return@mapNotNull null
             val lyric = value?.takeIf(String::isNotBlank) ?: return@mapNotNull null

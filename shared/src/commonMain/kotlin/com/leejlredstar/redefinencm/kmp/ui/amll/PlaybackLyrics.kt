@@ -30,8 +30,6 @@ internal data class PlaybackLyricInputs(
     val lyricMap: Map<Long?, String?> = emptyMap(),
     val wordLines: List<LyricParser.WordLine> = emptyList(),
     val untimedLines: List<String> = emptyList(),
-    val translatedLrc: String = "",
-    val romanLrc: String = "",
     val showTranslated: Boolean = false,
     val showRoman: Boolean = false,
 ) {
@@ -44,16 +42,13 @@ internal data class PlaybackLyricInputs(
         if (scopedState !is LyricUiState.Content) {
             return PlaybackLyrics(scopedState, EmptyPlaybackDocument, emptyList())
         }
-        // TTML already attaches supplements to the exact paragraph/vocal. Its LRC fields are
-        // compatibility projections and cannot distinguish concurrent foreground or backing vocals.
-        val hasEmbeddedSupplements = scopedState.capabilityLevel == LyricCapabilityLevel.TTML_FULL
+        // Supplements are already attached to the parsed lines. Reparsing raw LRC here would
+        // lose TTML vocal identity and could interpret NetEase timestamps in the wrong dialect.
         return PlaybackLyrics(
             state = scopedState,
             document = buildAmllLyricDocument(
                 lyricMap = lyricMap,
                 wordLines = wordLines,
-                translatedLrc = if (hasEmbeddedSupplements) "" else translatedLrc,
-                romanLrc = if (hasEmbeddedSupplements) "" else romanLrc,
                 showTranslated = showTranslated,
                 showRoman = showRoman,
             ),
@@ -76,8 +71,6 @@ internal fun rememberPlaybackLyrics(viewModel: NowPlayingViewModel, mediaId: Str
             viewModel.lyricMap,
             viewModel.wordLyricLines,
             viewModel.untimedLyricLines,
-            viewModel.rawTranslatedLyric,
-            viewModel.rawRomanLyric,
             viewModel.showTranslatedLyric,
             viewModel.showRomanLyric,
         ).conflate().map { viewModel.lyricInputs() }
@@ -94,8 +87,6 @@ private fun NowPlayingViewModel.lyricInputs() = PlaybackLyricInputs(
     lyricMap = lyricMap.value,
     wordLines = wordLyricLines.value,
     untimedLines = untimedLyricLines.value,
-    translatedLrc = rawTranslatedLyric.value,
-    romanLrc = rawRomanLyric.value,
     showTranslated = showTranslatedLyric.value,
     showRoman = showRomanLyric.value,
 )
