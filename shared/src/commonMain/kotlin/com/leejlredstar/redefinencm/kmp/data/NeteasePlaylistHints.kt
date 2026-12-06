@@ -21,7 +21,7 @@ internal class NeteasePlaylistHints(private val summary: suspend (Long) -> SongW
             for (ids in byId.keys.take(SmartPlaylistService.MAX_CATALOG_TRACKS).chunked(2)) {
                 ids.map { id -> async {
                     id to try {
-                        withTimeoutOrNull(3_000) { summary(id)?.playlistBpm() }
+                        withTimeoutOrNull(3_000) { summary(id)?.explicitBpm() }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
@@ -38,7 +38,7 @@ internal class NeteasePlaylistHints(private val summary: suspend (Long) -> SongW
 private const val BPM_TITLE = "BPM"
 private val bpmValue = Regex("([0-9]{2,3}(?:\\.[0-9]{1,3})?)(?:\\s*BPM)?", RegexOption.IGNORE_CASE)
 
-internal fun SongWikiSummary.playlistBpm(): Double? {
+internal fun SongWikiSummary.explicitBpm(): Double? {
     val sections = sections.filter { it.title.trim().equals(BPM_TITLE, ignoreCase = true) }
     val values = sections.flatMap { section -> section.values + listOfNotNull(section.description) }
         .map { it.trim() }.filter { it.isNotEmpty() }.distinct()

@@ -14,6 +14,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -53,10 +54,14 @@ internal fun AmllArtworkBackdrop(
     outgoing: AmllBackdropColors? = null,
     incoming: AmllBackdropColors? = null,
     transition: TransitionVisual? = null,
+    bpm: Double? = null,
     motionSeed: Int = remember { Random.nextInt() },
 ) {
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val elapsed = rememberBackdropTime(animate && !reducedMotion && lifecycleState.isAtLeast(Lifecycle.State.STARTED))
+    val elapsed = rememberBackdropTime(
+        animate && !reducedMotion && lifecycleState.isAtLeast(Lifecycle.State.STARTED),
+        amllBackdropSpeed(bpm),
+    )
     val motion = MaterialTheme.motionScheme
     val fade = remember(motion) { motion.slowEffectsSpec<Float>() }
     val palette = remember { BackdropPaletteTransition(colors) }
@@ -150,14 +155,16 @@ private data class DrawnBackdropPatch(
 
 // The decorative drift uses app timing; palette changes still use the theme's effects spring.
 @Composable
-private fun rememberBackdropTime(animate: Boolean): LongState {
+private fun rememberBackdropTime(animate: Boolean, targetSpeed: Double): LongState {
     val elapsed = remember { mutableLongStateOf(0L) }
+    val clock = remember { AmllBackdropClock(targetSpeed) }
+    val latestSpeed by rememberUpdatedState(targetSpeed)
     LaunchedEffect(animate) {
         if (!animate) return@LaunchedEffect
         var previous = withFrameNanos { it }
         while (true) {
             withFrameNanos { now ->
-                elapsed.longValue = advanceAmllBackdropTime(elapsed.longValue, now - previous)
+                elapsed.longValue = clock.advance(now - previous, latestSpeed)
                 previous = now
             }
         }

@@ -132,8 +132,10 @@ import androidx.compose.ui.unit.sp
 import com.leejlredstar.amll.compose.nextAmllArtworkUriAfterFailure
 import com.leejlredstar.redefinencm.kmp.ui.adaptive.LocalWindowFold
 import com.leejlredstar.redefinencm.kmp.ui.amll.AmllArtworkBackdrop
+import com.leejlredstar.redefinencm.kmp.ui.amll.AmllArtworkSelection
 import com.leejlredstar.redefinencm.kmp.ui.amll.LandscapeNowPlayingLyrics
 import com.leejlredstar.redefinencm.kmp.ui.amll.rememberAmllArtworkPalette
+import com.leejlredstar.redefinencm.kmp.ui.amll.rememberAmllBackdropBpm
 import com.leejlredstar.redefinencm.kmp.ui.amll.rememberDisplayedAmllPalette
 import com.leejlredstar.redefinencm.kmp.ui.theme.DarkColors
 import com.leejlredstar.redefinencm.kmp.ui.theme.buildContentAccentPalette
@@ -197,8 +199,8 @@ fun NowPlayingScreen(
     // Through a song transition the page travels with the music: the incoming cover dissolves
     // in over the outgoing one and the page's colours follow it, from the outgoing cover's to the
     // incoming one's, instead of jumping at the swap.
-    val visual = rememberTransitionVisual(player)
-    val blendKey = visual?.incoming?.id
+    val visual = rememberTransitionVisual(player)?.takeIf { media != null && (media == it.outgoing || media == it.incoming) }
+    val blendKey = visual
     val startPalette = remember(blendKey) { palette }
     val startAccent = remember(blendKey) { accent }
     val incomingAccent = rememberArtworkAccent(
@@ -214,8 +216,11 @@ fun NowPlayingScreen(
     val songWikiState by viewModel.songWikiUiState.collectAsState()
     // The dynamic cover plays over the artwork in the song details, which open from this page.
     val dynamicCoverUiState by viewModel.dynamicCoverUiState.collectAsState()
-    val localArtworkActive by viewModel.localArtworkActive.collectAsState()
-    val remoteArtworkUri by viewModel.remoteArtworkUri.collectAsState()
+    val occurrence by player.playbackOccurrence.collectAsState()
+    val localArtwork by viewModel.localArtworkState.collectAsState()
+    val localArtworkUri = localArtwork.localUriFor(media, occurrence)
+    val effectiveMedia = if (localArtworkUri != null) media?.copy(artworkUri = localArtworkUri) else media
+    val artworkFallback = media?.artworkUri?.takeIf { it.isNotBlank() && localArtworkUri != null && it != localArtworkUri }
     val outputVolume by player.volume.collectAsState()
     val android = remember { getPlatform().isAndroid }
     val controlsScroll = rememberScrollState()
@@ -264,28 +269,30 @@ fun NowPlayingScreen(
         val onDetails = { wikiMediaId = media?.id }
         if (landscape != null) {
             DeclareSystemBarBackground(dark = true)
-            val localMedia by viewModel.currentMedia.collectAsState()
-            val deckMedia = localMedia?.takeIf { it.id == media?.id } ?: media
+            val deckMedia = effectiveMedia
             val artworkUri = deckMedia?.artworkUri
-            val fallback = deckMedia?.takeIf { it.artworkUri != media?.artworkUri }?.let { media?.artworkUri }
-            val loadedPalette = rememberAmllArtworkPalette(artworkUri, fallback)
-            val backdropArtwork = rememberDisplayedAmllPalette(loadedPalette)
+            val fallback = artworkFallback
+            val artworkSelection = AmllArtworkSelection(occurrence, if (localArtworkUri != null) localArtwork.revision else 0L)
+            val loadedPalette = rememberAmllArtworkPalette(artworkUri, fallback, artworkSelection)
+            val backdropArtwork = rememberDisplayedAmllPalette(loadedPalette, keepWhileLoading = !reducedMotion)
             val blend = visual?.takeUnless { reducedMotion }
             val outgoingBackdrop = if (blend != null) {
                 // Freeze the outgoing source, including a local cover, when the metadata swaps.
-                val (outgoingUri, outgoingFallback) = remember(blend) {
-                    if (blend.outgoing.id == deckMedia?.id) artworkUri to fallback
-                    else blend.outgoing.artworkUri to null
+                val (outgoingUri, outgoingFallback, outgoingSelection) = remember(blend) {
+                    if (blend.outgoing == media) Triple(artworkUri, fallback, artworkSelection)
+                    else Triple(blend.outgoing.artworkUri, null, null)
                 }
-                val outgoingPalette = if (outgoingUri == artworkUri && outgoingFallback == fallback) {
+                val outgoingPalette = if (outgoingSelection == artworkSelection &&
+                    outgoingUri == artworkUri && outgoingFallback == fallback
+                ) {
                     loadedPalette
                 } else {
-                    rememberAmllArtworkPalette(outgoingUri, outgoingFallback)
+                    rememberAmllArtworkPalette(outgoingUri, outgoingFallback, outgoingSelection)
                 }
                 outgoingPalette?.backdrop
             } else null
             val incomingBackdrop = if (blend != null) {
-                val nextPalette = if (blend.incoming.artworkUri == artworkUri) loadedPalette
+                val nextPalette = if (blend.incoming == media) loadedPalette
                 else rememberAmllArtworkPalette(blend.incoming.artworkUri)
                 // Wait for the incoming cover before blending; use neutral for truly gray art.
                 nextPalette?.takeIf { it.hasArtwork }?.backdrop
@@ -298,14 +305,19 @@ fun NowPlayingScreen(
                 player.setVolume(volume)
             }
             // Background covers the window; only the deck and lyric column take the safe insets.
+            val playingBackdrop = isActive && nowPlaying.isPlaying
             AmllArtworkBackdrop(
                 colors = backdropArtwork.backdrop,
-                animate = isActive && nowPlaying.isPlaying && backdropArtwork.hasArtwork,
+                animate = playingBackdrop && loadedPalette?.hasArtwork == true,
                 reducedMotion = reducedMotion,
                 modifier = Modifier.matchParentSize(),
                 outgoing = outgoingBackdrop,
                 incoming = incomingBackdrop,
                 transition = blend,
+                bpm = rememberAmllBackdropBpm(
+                    player, media?.id, occurrence,
+                    enabled = playingBackdrop && !reducedMotion && loadedPalette?.hasArtwork != false,
+                ),
             )
             Box(Modifier.inPlaybackPane(safePane)) {
                 LandscapeNowPlayingLayout(
@@ -523,16 +535,14 @@ fun NowPlayingScreen(
         )
     }
 
-    val dynamicCoverUrl = dynamicCoverUiState.urlFor(media?.id)
-        .takeUnless { localArtworkActive || reducedMotion }
+    val dynamicCoverUrl = if (isActive && !reducedMotion) dynamicCoverUiState.urlFor(media, occurrence, localArtwork) else null
     SongWikiDetailsSheet(
         visible = showSongWiki,
         songTitle = media?.title,
         songArtist = media?.artist,
         albumTitle = media?.albumTitle,
-        artworkUri = media?.artworkUri,
-        fallbackArtworkUri = remoteArtworkUri
-            .takeIf { localArtworkActive && it.isNotBlank() && it != media?.artworkUri },
+        artworkUri = effectiveMedia?.artworkUri,
+        fallbackArtworkUri = artworkFallback,
         durationMs = media?.duration,
         state = songWikiState.scopedToMedia(media?.id),
         accentPalette = palette,

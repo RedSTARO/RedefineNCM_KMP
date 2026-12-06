@@ -54,7 +54,7 @@ internal class SpectralAnalyzer {
     private val chromaBins = chromaBinMap()
 
     /** [samples] are mono at [BeatModelFeatures.SAMPLE_RATE_HZ]. */
-    fun analyze(samples: FloatArray): SpectralFeatures {
+    fun analyze(samples: FloatArray, checkCancelled: () -> Unit = {}): SpectralFeatures {
         val n = samples.size
         val frameCount = if (n == 0) 0 else 1 + n / BeatModelFeatures.HOP_SIZE
         val values = FloatArray(frameCount * BeatModelFeatures.MEL_BINS)
@@ -65,6 +65,7 @@ internal class SpectralAnalyzer {
         val scale = 1.0 / sqrt(BeatModelFeatures.FFT_SIZE.toDouble())
         val padding = BeatModelFeatures.FFT_SIZE / 2
         for (t in 0 until frameCount) {
+            if (t % 32 == 0) checkCancelled()
             val origin = t * BeatModelFeatures.HOP_SIZE - padding
             for (i in 0 until BeatModelFeatures.FFT_SIZE) {
                 frame[i] = samples[reflectIndex(origin + i, n)] * window[i]

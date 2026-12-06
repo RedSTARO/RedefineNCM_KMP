@@ -27,6 +27,7 @@ import com.leejlredstar.redefinencm.kmp.ui.component.NativeDynamicCoverLayer
 @Composable
 internal fun AmllBackdropVideo(
     mediaId: String?,
+    occurrence: Long,
     url: String?,
     androidPresentation: Boolean,
     isActive: Boolean,
@@ -39,11 +40,11 @@ internal fun AmllBackdropVideo(
     } else {
         null
     }
-    var hasFrame by remember(isActive, mediaId, videoUrl) { mutableStateOf(false) }
+    var hasFrame by remember(mediaId, occurrence, videoUrl) { mutableStateOf(false) }
     // Each reveal starts opaque. An unavailable source drops the animation and restores the
     // palette immediately instead of fading in over an empty surface (or the previous track).
     val paletteFade = if (videoUrl != null && hasFrame) {
-        val fade = remember(mediaId, videoUrl) { Animatable(1f) }
+        val fade = remember(mediaId, occurrence, videoUrl) { Animatable(1f) }
         val motion = MaterialTheme.motionScheme
         LaunchedEffect(fade, motion) { fade.animateTo(0f, motion.slowEffectsSpec()) }
         fade
@@ -54,7 +55,7 @@ internal fun AmllBackdropVideo(
     Box(modifier) {
         if (videoUrl != null) {
             val isUIKitUnderlay = remember { getPlatform().let { it.isMobile && !it.isAndroid } }
-            key(mediaId, videoUrl) {
+            key(mediaId, occurrence, videoUrl) {
                 AmllBackground(
                     artworkUri = null,
                     fallbackArtworkUri = null,

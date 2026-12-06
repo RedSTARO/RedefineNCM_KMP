@@ -19,6 +19,10 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.isSuccess
 import io.ktor.utils.io.cancel
 import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.onSubscription
 
 /**
  * Owns the durable lyric and artwork sidecars associated with downloaded audio.
@@ -29,6 +33,12 @@ import io.ktor.utils.io.readAvailable
 class LocalMediaAssets(
     private val externalHttpClient: ExternalHttpClient,
 ) {
+    private val artworkChanges = MutableSharedFlow<Long>()
+
+    /** Audio can be published before its cover. Observe later writes even if the URI stays the same. */
+    internal fun observeArtworkChanges(songId: Long): Flow<Long> =
+        artworkChanges.onSubscription { emit(songId) }.filter { it == songId }
+
     suspend fun saveLyrics(
         songId: Long,
         document: LyricDocument,
@@ -141,6 +151,7 @@ class LocalMediaAssets(
             mimeType = format.mimeType,
             bytes = bytes,
         )
+        artworkChanges.emit(songId)
         val snapshot = LocalMediaAssetStorage.inspect(songId)
         check(snapshot.artworkFileName == fileName) { strings.coverFileUnreadableAfterWrite }
         return fileName
@@ -159,8 +170,11 @@ class LocalMediaAssets(
         LocalMediaAssetStorage.releaseArtworkUri(uri)
     }
 
-    suspend fun delete(songId: Long): Boolean =
-        LocalMediaAssetStorage.deleteAssets(songId)
+    suspend fun delete(songId: Long): Boolean {
+        val deleted = LocalMediaAssetStorage.deleteAssets(songId)
+        if (deleted) artworkChanges.emit(songId)
+        return deleted
+    }
 }
 
 internal fun LyricDocument.toOriginalLyricSidecars(songId: Long): List<LocalTextMediaAsset> {

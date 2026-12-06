@@ -1,8 +1,11 @@
 package com.leejlredstar.redefinencm.kmp.util
 
 import com.leejlredstar.redefinencm.kmp.i18n.strings
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -13,6 +16,7 @@ object DownloadedSongsCache {
     val version: StateFlow<Int> = cache.version
     fun isDownloaded(songId: Long): Boolean = songId in cache.snapshot()
     fun snapshot(): Map<Long, DownloadedSongSnapshot> = cache.snapshot()
+    internal fun observeTrack(songId: Long): Flow<DownloadedSongSnapshot?> = cache.observeTrack(songId)
     suspend fun ensureInitialized(): DownloadScanResult = cache.ensureInitialized()
     suspend fun refreshSnapshots(): DownloadScanResult = cache.refreshSnapshots()
     fun upsert(snapshot: DownloadedSongSnapshot) = cache.upsert(snapshot)
@@ -32,6 +36,9 @@ internal class DownloadedSongIndex(private val scan: suspend () -> DownloadScanR
     val version: StateFlow<Int> = mutableVersion
 
     fun snapshot(): Map<Long, DownloadedSongSnapshot> = state.value.snapshots
+
+    fun observeTrack(songId: Long): Flow<DownloadedSongSnapshot?> =
+        state.map { it.snapshots[songId] }.distinctUntilChanged()
 
     /** An upsert alone is not proof that the whole library was ever read. */
     suspend fun ensureInitialized(): DownloadScanResult {

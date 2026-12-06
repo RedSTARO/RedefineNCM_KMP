@@ -11,9 +11,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -25,7 +28,7 @@ import kotlin.time.TimeSource
 private val RETRY_AFTER = 5.minutes
 
 /** How much of each end's music the beat grid is fitted to. */
-private const val GRID_FOCUS_MS = 30_000L
+internal const val GRID_FOCUS_MS = 30_000L
 
 /** Where the beat model stands, for the Settings row that explains what smart transitions use. */
 sealed interface BeatAcceleratorState {
@@ -77,6 +80,7 @@ class TrackAnalyzer(
     private val analysisSlots = Semaphore(2)
     private val cacheLock = Mutex()
     private val cache = LinkedHashMap<String, TrackAnalysis>()
+    private val cacheRevision = MutableStateFlow(0L)
     private val inFlight = HashMap<String, Pending>()
     // A track that could not be fetched or decoded is not retried on every re-plan: each retry
     // would download it again. It is tried again after RETRY_AFTER.
@@ -90,6 +94,10 @@ class TrackAnalyzer(
 
     /** The cached analysis for [mediaId], without starting one. */
     suspend fun cached(mediaId: String): TrackAnalysis? = cacheLock.withLock { cache[mediaId] }
+
+    /** Passive consumers can see an analysis finish or be replaced without starting a decode. */
+    internal fun observeCached(mediaId: String): Flow<TrackAnalysis?> =
+        cacheRevision.map { cached(mediaId) }.distinctUntilChanged()
 
     /**
      * The analysis of [media], decoding it if needed. Null when the track cannot be fetched or
@@ -135,8 +143,9 @@ class TrackAnalyzer(
             }
             return cacheLock.withLock {
                 if (result.analysis != null) {
-                    cache[media.id] = result.analysis
+                    val previous = cache.put(media.id, result.analysis)
                     while (cache.size > cacheSize) cache.remove(cache.keys.first())
+                    if (previous !== result.analysis) cacheRevision.value += 1
                     result
                 } else {
                     failures[media.id] = Failure(result.noSource, TimeSource.Monotonic.markNow())

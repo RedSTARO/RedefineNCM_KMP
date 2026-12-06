@@ -26,12 +26,12 @@ class NeteasePlaylistHintsTest {
     @Test
     fun realWikiStructureKeepsOnlyTheExplicitTempoSection() {
         val summary = ApiJson.decodeFromString<SongWikiSummaryResponse>(response).toSongWikiSummary()
-        assertEquals(71.0, summary.playlistBpm())
+        assertEquals(71.0, summary.explicitBpm())
     }
 
     @Test
     fun rejectsUnlabeledOutOfRangeOrContradictoryNumbers() {
-        fun bpm(vararg sections: SongWikiSection) = SongWikiSummary(sections.toList()).playlistBpm()
+        fun bpm(vararg sections: SongWikiSection) = SongWikiSummary(sections.toList()).explicitBpm()
         assertNull(bpm(SongWikiSection("Date", listOf("2022", "123"))))
         assertNull(bpm(SongWikiSection("BPM", listOf("110–116"))))
         assertNull(bpm(SongWikiSection("BPM", listOf("300"))))

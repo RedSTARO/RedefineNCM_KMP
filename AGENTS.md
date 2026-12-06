@@ -967,8 +967,12 @@ same media-scoped lyric and playback inputs, and the landscape-derived artwork b
 uses Material Color Utilities' Celebi quantizer and Score to rank up to five cover seeds. Dark,
 muted HCT shades form the background and five soft-edged patches. A cover with fewer seeds uses
 tonal variants of its dominant hue rather than generated complementary colors. The patches drift
-along independent, smoothly changing random paths only while playing on the visible route. With
-reduced motion the background stays still and palette changes snap. The dedicated lyric route
+along independent, smoothly changing random paths only while playing on the visible route. A
+reliable cached beat grid, bounded local intro, or explicit song-wiki BPM can change their drift
+speed, never audio playback; missing evidence leaves the default speed. Resolve the active cover,
+video readiness, and BPM against both the track and its playback occurrence, so a late result
+cannot affect a later selection of the same song. With reduced motion the background stays still
+and palette changes snap. The dedicated lyric route
 keeps opted-in video covers above this palette once a frame is available; the inline pane does not
 start a second video or request lyrics separately.
 The lyrics shortcut pushes `PushedDest.FullLyric` → `AmllPlayerScreen` → `NativeAmllScreen`.

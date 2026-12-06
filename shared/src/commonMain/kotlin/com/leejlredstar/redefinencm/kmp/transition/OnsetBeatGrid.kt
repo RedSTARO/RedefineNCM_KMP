@@ -11,7 +11,8 @@ private const val FRAME_MS = 1_000.0 / BeatModelFeatures.FRAMES_PER_SECOND
 private const val MAX_FRAMES = 30 * BeatModelFeatures.FRAMES_PER_SECOND
 private const val MIN_BARS = 6
 private const val BEATS_PER_BAR = 4
-private const val MIN_BEATS = MIN_BARS * BEATS_PER_BAR
+private const val MIN_GRID_BEATS = MIN_BARS * BEATS_PER_BAR
+private const val MIN_TEMPO_BEATS = 12
 // Do not octave-fold an ambiguous pulse. A groove outside this range can still use the model.
 private const val MIN_PERIOD = 16.0 // frames, about 188 BPM
 private const val MAX_PERIOD = 48.0 // about 63 BPM
@@ -29,6 +30,57 @@ fun estimateOnsetBeatGrid(
     untilMs: Long,
     edge: GridEdge,
 ): BeatGrid? {
+    val (first, clock, inliers, confidence) =
+        fitSteadyPulse(mel, sectionStartMs, fromMs, untilMs, edge, MIN_GRID_BEATS) ?: return null
+    val accents = measureAccents(inliers, BEATS_PER_BAR)
+    val phase = accents.indices.maxBy { accents[it].share }
+    val accent = accents[phase]
+    if (accent.ratios.size < MIN_BARS || accent.share < 0.8 || median(accent.ratios) < 1.12) return null
+    // Two equally strong beats per bar have no unique downbeat. A conflicting four-beat phase
+    // or a comparable triple/irregular meter is not resolved by a preference for 4/4.
+    if (accents.indices.any { it != phase && accents[it].share >= accent.share - 0.1 }) return null
+    for (meter in intArrayOf(2, 3, 5, 6, 7)) {
+        if (measureAccents(inliers, meter).any { it.ratios.size >= 4 && it.share >= accent.share - 0.1 }) return null
+    }
+    return BeatGrid(
+        anchorMs = sectionStartMs + (first + clock.origin) * FRAME_MS,
+        periodMs = clock.period * FRAME_MS,
+        beatsPerBar = BEATS_PER_BAR,
+        downbeatIndex = phase,
+        confidence = confidence,
+        downbeatConfidence = accent.share,
+    )
+}
+
+/**
+ * Fits a steady tempo in the first 30 seconds of the requested track-time window. [mel] starts
+ * at track time zero. Returns null without enough pulse evidence; no meter or downbeat is required.
+ */
+internal fun estimateOnsetTempoBpm(mel: MelFrames, fromMs: Long, untilMs: Long): Double? {
+    // At a slow tempo, a short attack may occupy less than 5% of the frames even in
+    // a steady groove. Retry with a sparser flux reference, but keep the clock/evidence gates.
+    val fit = fitSteadyPulse(mel, 0, fromMs, untilMs, GridEdge.START, MIN_TEMPO_BEATS)
+        ?: fitSteadyPulse(mel, 0, fromMs, untilMs, GridEdge.START, MIN_TEMPO_BEATS, fluxPercentile = 0.98)
+        ?: return null
+    return 60_000.0 / (fit.clock.period * FRAME_MS)
+}
+
+private data class PulseFit(
+    val first: Int,
+    val clock: PulseClock,
+    val inliers: List<Pulse>,
+    val confidence: Double,
+)
+
+private fun fitSteadyPulse(
+    mel: MelFrames,
+    sectionStartMs: Long,
+    fromMs: Long,
+    untilMs: Long,
+    edge: GridEdge,
+    minBeats: Int,
+    fluxPercentile: Double = 0.95,
+): PulseFit? {
     if (untilMs <= fromMs || mel.frameCount == 0) return null
     var first = ceil((fromMs.toDouble() - sectionStartMs) / FRAME_MS).toInt().coerceAtLeast(0)
     var last = floor((untilMs.toDouble() - sectionStartMs) / FRAME_MS).toInt().coerceAtMost(mel.frameCount - 1)
@@ -37,9 +89,9 @@ fun estimateOnsetBeatGrid(
         if (edge == GridEdge.START) last = first + MAX_FRAMES - 1 else first = last - MAX_FRAMES + 1
     }
     val count = last - first + 1
-    if (count < (MIN_BEATS - 1) * MIN_PERIOD) return null
-    val attacks = findAttacks(mel, first, count) ?: return null
-    if (attacks.size < MIN_BEATS) return null
+    if (count < (minBeats - 1) * MIN_PERIOD) return null
+    val attacks = findAttacks(mel, first, count, fluxPercentile) ?: return null
+    if (attacks.size < minBeats) return null
 
     val intervals = attacks.zipWithNext { a, b -> (b.frame - a.frame).toDouble() }
     val plausible = intervals.filter { it in MIN_PERIOD..MAX_PERIOD }
@@ -56,7 +108,7 @@ fun estimateOnsetBeatGrid(
     }
     val initial = fitLine(beats)
     val inliers = beats.filter { abs(initial.error(it)) <= 2.0 }
-    if (inliers.size < MIN_BEATS || inliers.size < beats.size * 0.90) return null
+    if (inliers.size < minBeats || inliers.size < beats.size * 0.90) return null
     val clock = fitLine(inliers)
     val jitter = sqrt(inliers.sumOf { val e = clock.error(it); e * e } / inliers.size)
     val coverage = (inliers.size * clock.period / count).coerceAtMost(1.0)
@@ -64,25 +116,7 @@ fun estimateOnsetBeatGrid(
         inliers.first().attack.frame > 2.25 * clock.period ||
         count - inliers.last().attack.frame > 2.25 * clock.period
     ) return null
-
-    val accents = measureAccents(inliers, BEATS_PER_BAR)
-    val phase = accents.indices.maxBy { accents[it].share }
-    val accent = accents[phase]
-    if (accent.ratios.size < MIN_BARS || accent.share < 0.8 || median(accent.ratios) < 1.12) return null
-    // Two equally strong beats per bar have no unique downbeat. A conflicting four-beat phase
-    // or a comparable triple/irregular meter is not resolved by a preference for 4/4.
-    if (accents.indices.any { it != phase && accents[it].share >= accent.share - 0.1 }) return null
-    for (meter in intArrayOf(2, 3, 5, 6, 7)) {
-        if (measureAccents(inliers, meter).any { it.ratios.size >= 4 && it.share >= accent.share - 0.1 }) return null
-    }
-    return BeatGrid(
-        anchorMs = sectionStartMs + (first + clock.origin) * FRAME_MS,
-        periodMs = clock.period * FRAME_MS,
-        beatsPerBar = BEATS_PER_BAR,
-        downbeatIndex = phase,
-        confidence = coverage * (1.0 - jitter / 2.0),
-        downbeatConfidence = accent.share,
-    )
+    return PulseFit(first, clock, inliers, coverage * (1.0 - jitter / 2.0))
 }
 
 private data class Attack(val frame: Int, val strength: Double)
@@ -99,7 +133,7 @@ private fun fitLine(beats: List<Pulse>): PulseClock {
     return PulseClock(y - x * period, period)
 }
 
-private fun findAttacks(mel: MelFrames, first: Int, count: Int): List<Attack>? {
+private fun findAttacks(mel: MelFrames, first: Int, count: Int, reference: Double): List<Attack>? {
     val bins = BeatModelFeatures.MEL_BINS
     val flux = Array(3) { DoubleArray(count) }
     val bass = DoubleArray(count)
@@ -117,7 +151,7 @@ private fun findAttacks(mel: MelFrames, first: Int, count: Int): List<Attack>? {
         }
     }
     val widths = intArrayOf(8, 24, bins - 32)
-    val scales = DoubleArray(3) { percentile(flux[it], 0.95) / widths[it] }
+    val scales = DoubleArray(3) { percentile(flux[it], reference) / widths[it] }
     if (scales[0] < 0.04 || maxOf(scales[1], scales[2]) < 0.04) return null
     for (band in flux.indices) {
         val normalizer = widths[band] * maxOf(scales[band], 0.04)

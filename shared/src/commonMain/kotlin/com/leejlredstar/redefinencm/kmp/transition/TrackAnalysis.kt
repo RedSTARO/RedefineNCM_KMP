@@ -53,8 +53,8 @@ class DecodedTrackEnds(val durationMs: Long, val head: AnalysisWindow?, val tail
 
 /**
  * Decodes the ends of one track for analysis. Each platform implements it over its own decoder:
- * FFmpeg on the desktop, MediaExtractor and MediaCodec on Android, AVAssetReader on iOS, and
- * `decodeAudioData` in the browser.
+ * FFmpeg on the desktop, MediaExtractor and MediaCodec on Android, and `decodeAudioData` in
+ * the browser.
  *
  * [url] is whatever the platform player would play: a CDN URL or a local file or content URI.
  * Implementations resample to [BeatModelFeatures.SAMPLE_RATE_HZ] mono themselves, because every
@@ -62,4 +62,9 @@ class DecodedTrackEnds(val durationMs: Long, val head: AnalysisWindow?, val tail
  */
 fun interface TrackEndsDecoder {
     suspend fun decode(url: String, sectionMs: Long, knownDurationMs: Long): DecodedTrackEnds?
+}
+
+/** Separate capability: read a bounded intro from a local file without a seek or network stream. */
+internal fun interface LocalTrackIntroDecoder {
+    suspend fun decodeLocalIntro(uri: String, lengthMs: Long): AnalysisWindow?
 }

@@ -1,13 +1,40 @@
 package com.leejlredstar.redefinencm.kmp.util
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 
 class DownloadedSongIndexTest {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun perTrackObserverIgnoresUnrelatedDownloadsAndFailedScans() = runTest {
+        var scans = 0
+        val index = DownloadedSongIndex { scans++; DownloadScanResult.Failure("offline fixture") }
+        val file = DownloadedSongSnapshot(1, "1.wav", "file:/fixture/1.wav", 100, 2L)
+        val changed = file.copy(lastModifiedEpochMillis = 3L)
+        val updates = mutableListOf<DownloadedSongSnapshot?>()
+        backgroundScope.launch { index.observeTrack(file.id).collect { updates += it } }
+        runCurrent()
+        assertEquals(0, scans)
+        index.upsert(file)
+        runCurrent()
+        index.upsert(DownloadedSongSnapshot(2, "2.wav"))
+        index.refreshSnapshots()
+        runCurrent()
+        index.upsert(changed)
+        runCurrent()
+        index.remove(file.id)
+        runCurrent()
+        assertEquals(listOf(null, file, changed, null), updates)
+        assertEquals(1, scans)
+    }
+
     @Test
     fun anUpsertDuringTheFirstScanCannotTurnAPartialCacheIntoSuccess() = runTest {
         val enumerating = CompletableDeferred<Unit>()

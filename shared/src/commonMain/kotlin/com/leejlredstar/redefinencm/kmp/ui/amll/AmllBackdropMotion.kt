@@ -2,6 +2,8 @@ package com.leejlredstar.redefinencm.kmp.ui.amll
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import kotlin.math.exp
+import kotlin.math.roundToLong
 
 // Loosely spread the patches across the page. Their roaming areas overlap; the main patch
 // can drift across the page, and the others don't have to move in step with it.
@@ -56,6 +58,25 @@ private fun backdropKnot(seed: Int, index: Int): Offset {
     return Offset((bits ushr 16) / 65_536f, (bits and 0xffff) / 65_536f)
 }
 
-internal fun advanceAmllBackdropTime(elapsedNanos: Long, frameDeltaNanos: Long): Long =
-    // A stalled UI or hidden browser tab should not jump the colors on return.
-    elapsedNanos + frameDeltaNanos.coerceIn(0L, 64_000_000L)
+// At 120 BPM the drift is unchanged. The bounds keep particularly slow or fast songs
+// from making this decorative background stall or compete with the lyrics.
+internal fun amllBackdropSpeed(bpm: Double?): Double =
+    bpm?.takeIf { it in 45.0..250.0 }?.let { (it / 120.0).coerceIn(0.6, 1.6) } ?: 1.0
+
+internal class AmllBackdropClock(initialSpeed: Double) {
+    var elapsedNanos = 0L
+        private set
+    var speed = initialSpeed
+        private set
+
+    fun advance(frameDeltaNanos: Long, targetSpeed: Double): Long {
+        // Do not catch up after a stalled UI or suspended browser tab. Integrate only the
+        // new delta, so a tempo arriving late or changing on a seek cannot move the path.
+        val delta = frameDeltaNanos.coerceIn(0L, 64_000_000L)
+        val previousSpeed = speed
+        val follow = 1.0 - exp(-delta.toDouble() / 320_000_000.0)
+        speed += (targetSpeed - speed) * follow
+        elapsedNanos += (delta * (previousSpeed + speed) / 2.0).roundToLong()
+        return elapsedNanos
+    }
+}

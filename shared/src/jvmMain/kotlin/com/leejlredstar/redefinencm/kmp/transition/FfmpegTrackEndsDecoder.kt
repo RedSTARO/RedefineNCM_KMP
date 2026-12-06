@@ -18,11 +18,24 @@ import kotlin.math.roundToLong
  * two tracks play together. So the decoder first seeks once inside the head it already has, finds
  * by matching samples where it really landed, and moves the tail's start by the same error.
  */
-internal class FfmpegTrackEndsDecoder : TrackEndsDecoder {
+internal class FfmpegTrackEndsDecoder : TrackEndsDecoder, LocalTrackIntroDecoder {
     override suspend fun decode(url: String, sectionMs: Long, knownDurationMs: Long): DecodedTrackEnds? =
+        readTrack { checkCancelled -> decodeBlocking(url, sectionMs, knownDurationMs, checkCancelled) }
+
+    override suspend fun decodeLocalIntro(uri: String, lengthMs: Long): AnalysisWindow? {
+        if (!uri.startsWith("file:")) return null
+        return readTrack { checkCancelled ->
+            checkCancelled()
+            FfmpegAudioSource.open(uri, 0L, RATE, 1).use { source ->
+                AnalysisWindow(0L, readMs(source, lengthMs, checkCancelled))
+            }
+        }
+    }
+
+    private suspend fun <T> readTrack(read: (() -> Unit) -> T): T? =
         withContext(Dispatchers.IO) {
             try {
-                decodeBlocking(url, sectionMs, knownDurationMs) { ensureActive() }
+                read { ensureActive() }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {

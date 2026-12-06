@@ -6,6 +6,7 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.MediaExtractorCompat
 import kotlinx.coroutines.CancellationException
@@ -30,14 +31,23 @@ import kotlin.math.roundToLong
  * and moves the tail's start by the same error.
  */
 @OptIn(UnstableApi::class)
-internal class MediaCodecTrackEndsDecoder(private val context: Context) : TrackEndsDecoder {
+internal class MediaCodecTrackEndsDecoder(private val context: Context) : TrackEndsDecoder, LocalTrackIntroDecoder {
     override suspend fun decode(url: String, sectionMs: Long, knownDurationMs: Long): DecodedTrackEnds? =
+        readTrack(url) { reader -> decodeEnds(reader, sectionMs, knownDurationMs) }
+
+    override suspend fun decodeLocalIntro(uri: String, lengthMs: Long): AnalysisWindow? {
+        val scheme = Uri.parse(uri).scheme
+        if (scheme != "file" && scheme != "content") return null
+        return readTrack(uri) { reader ->
+            AnalysisWindow(0L, reader.read(framesFor(lengthMs), skipSourceFrames = reader.encoderDelayFrames))
+        }
+    }
+
+    private suspend fun <T> readTrack(url: String, read: (TrackReader) -> T): T? =
         withContext(Dispatchers.IO) {
             val scope = this
             try {
-                TrackReader(context, url) { scope.ensureActive() }.use { reader ->
-                    decodeEnds(reader, sectionMs, knownDurationMs)
-                }
+                TrackReader(context, url) { scope.ensureActive() }.use(read)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -140,9 +150,11 @@ private class TrackReader(
             -1L
         }
         val mime = format.getString(MediaFormat.KEY_MIME)!!
-        // Float output where the decoder offers it; a decoder that ignores the request answers
-        // with 16-bit PCM, and the output format says which.
-        format.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT)
+        // For compressed input this requests float output when supported. For audio/raw the
+        // encoding describes the extractor's actual bytes; do not label a PCM16 WAV as float.
+        if (mime != MimeTypes.AUDIO_RAW) {
+            format.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT)
+        }
         codec = try {
             MediaCodec.createDecoderByType(mime).apply {
                 configure(format, null, null, 0)

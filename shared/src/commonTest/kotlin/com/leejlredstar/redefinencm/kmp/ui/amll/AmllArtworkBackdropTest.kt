@@ -86,11 +86,39 @@ class AmllArtworkBackdropTest {
 
     @Test
     fun elapsedPlaybackTimeDoesNotLoopOrJumpOverStalls() {
-        var elapsed = 0L
-        repeat(500) { elapsed = advanceAmllBackdropTime(elapsed, frameDeltaNanos = 25_000_000L) }
-        assertEquals(12_500_000_000L, elapsed)
-        assertEquals(elapsed, advanceAmllBackdropTime(elapsed, frameDeltaNanos = -1L))
-        assertEquals(elapsed + 64_000_000L, advanceAmllBackdropTime(elapsed, frameDeltaNanos = 20_000_000_000L))
+        val clock = AmllBackdropClock(1.0)
+        repeat(500) { clock.advance(frameDeltaNanos = 25_000_000L, targetSpeed = 1.0) }
+        assertEquals(12_500_000_000L, clock.elapsedNanos)
+        assertEquals(12_500_000_000L, clock.advance(frameDeltaNanos = -1L, targetSpeed = 1.0))
+        assertEquals(12_564_000_000L, clock.advance(frameDeltaNanos = 20_000_000_000L, targetSpeed = 1.0))
+    }
+
+    @Test
+    fun driftSpeedFollowsBpmWithoutWildExtremes() {
+        assertEquals(0.6, amllBackdropSpeed(72.0))
+        assertEquals(1.0, amllBackdropSpeed(120.0))
+        assertEquals(1.25, amllBackdropSpeed(150.0))
+        assertEquals(1.6, amllBackdropSpeed(240.0))
+        assertEquals(1.0, amllBackdropSpeed(null))
+        assertEquals(1.0, amllBackdropSpeed(Double.NaN))
+        assertEquals(1.0, amllBackdropSpeed(Double.POSITIVE_INFINITY))
+        assertEquals(1.0, amllBackdropSpeed(0.0))
+    }
+
+    @Test
+    fun tempoChangesOnlyTheNewDeltaAndEasesIntoTheNewSpeed() {
+        val clock = AmllBackdropClock(amllBackdropSpeed(72.0))
+        repeat(100) { clock.advance(20_000_000L, amllBackdropSpeed(72.0)) }
+        val atChange = clock.elapsedNanos
+        assertEquals(1_200_000_000L, atChange)
+        val fast = amllBackdropSpeed(150.0)
+        assertEquals(atChange, clock.advance(0, fast))
+        val next = clock.advance(20_000_000L, fast)
+        assertTrue(next - atChange in 12_000_001L until 20_000_000L)
+        assertTrue(clock.speed in 0.6..fast)
+        repeat(120) { clock.advance(20_000_000L, fast) }
+        assertEquals(fast, clock.speed, 0.001)
+        assertTrue(clock.advance(20_000_000L, fast) - atChange > 2_700_000_000L)
     }
 
     @Test

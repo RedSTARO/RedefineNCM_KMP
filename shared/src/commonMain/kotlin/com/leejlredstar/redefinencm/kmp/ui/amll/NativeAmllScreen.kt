@@ -59,6 +59,7 @@ import com.leejlredstar.amll.compose.rememberReducedMotionEnabled
 import com.leejlredstar.redefinencm.kmp.getPlatform
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.lyric.LyricStateOverlay
+import com.leejlredstar.redefinencm.kmp.player.PlatformPlayer
 import com.leejlredstar.redefinencm.kmp.player.PlayerStatusRestoreState
 import com.leejlredstar.redefinencm.kmp.ui.component.AutoHideMiniPlayerController
 import com.leejlredstar.redefinencm.kmp.ui.component.PlaybackFold
@@ -101,29 +102,32 @@ fun NativeAmllScreen(
     onBack: () -> Unit = {},
     viewModel: NowPlayingViewModel = koinInject(),
     isActive: Boolean = true,
+    player: PlatformPlayer = koinInject(),
 ) {
-    val metadata by viewModel.currentMedia.collectAsState()
+    val metadata by player.currentMedia.collectAsState()
+    val occurrence by player.playbackOccurrence.collectAsState()
     val playerStatusRestoreState by viewModel.playerStatusRestoreState.collectAsState()
     val dynamicCoverState by viewModel.dynamicCoverUiState.collectAsState()
-    val localArtworkActive by viewModel.localArtworkActive.collectAsState()
-    val remoteArtworkUri by viewModel.remoteArtworkUri.collectAsState()
+    val localArtwork by viewModel.localArtworkState.collectAsState()
     val (lyricUiState, document, untimedLyricLines) = rememberPlaybackLyrics(viewModel, metadata?.id)
 
     var controllerRevealRequest by remember { mutableIntStateOf(0) }
     val reducedMotion = rememberReducedMotionEnabled()
     val platform = remember { getPlatform() }
 
-    val isPlaying by viewModel.isPlaying.collectAsState()
-    val primaryArtworkUri = metadata?.artworkUri
-    val fallbackArtworkUri = remoteArtworkUri.takeIf { localArtworkActive }
-    val artwork = rememberDisplayedAmllPalette(rememberAmllArtworkPalette(primaryArtworkUri, fallbackArtworkUri))
+    val isPlaying by player.isPlaying.collectAsState()
+    val localUri = localArtwork.localUriFor(metadata, occurrence)
+    val remoteUri = metadata?.artworkUri
+    val artworkSelection = AmllArtworkSelection(occurrence, if (localUri != null) localArtwork.revision else 0L)
+    val loadedArtwork = rememberAmllArtworkPalette(localUri ?: remoteUri, remoteUri, artworkSelection)
+    val artwork = rememberDisplayedAmllPalette(loadedArtwork, keepWhileLoading = !reducedMotion)
     val accent by animateColorAsState(
         targetValue = artwork.accent ?: DarkColors.primaryContainer,
         animationSpec = if (reducedMotion) snap() else MaterialTheme.motionScheme.slowEffectsSpec(),
         label = "fullLyricArtworkAccent",
     )
     val palette = remember(accent) { buildContentAccentPalette(accent, DarkColors) }
-    val dynamicCoverUrl = dynamicCoverState.urlFor(metadata?.id).takeUnless { localArtworkActive }
+    val dynamicCoverUrl = dynamicCoverState.urlFor(metadata, occurrence, localArtwork)
     // The backdrop stays dark under the bars whatever the app theme.
     DeclareSystemBarBackground(dark = true)
     BoxWithConstraints(
@@ -135,17 +139,23 @@ fun NativeAmllScreen(
         val windowHeight = maxHeight
         AmllBackdropVideo(
             mediaId = metadata?.id,
+            occurrence = occurrence,
             url = dynamicCoverUrl,
             androidPresentation = platform.isAndroid,
             isActive = isActive,
             reducedMotion = reducedMotion,
             modifier = Modifier.fillMaxSize(),
         ) { modifier, videoReady ->
+            val playingBackdrop = isActive && isPlaying && !videoReady
             AmllArtworkBackdrop(
                 colors = artwork.backdrop,
-                animate = isActive && isPlaying && artwork.hasArtwork && !videoReady,
+                animate = playingBackdrop && loadedArtwork?.hasArtwork == true,
                 reducedMotion = reducedMotion,
                 modifier = modifier,
+                bpm = rememberAmllBackdropBpm(
+                    player, metadata?.id, occurrence,
+                    enabled = playingBackdrop && !reducedMotion && loadedArtwork?.hasArtwork != false,
+                ),
             )
         }
 

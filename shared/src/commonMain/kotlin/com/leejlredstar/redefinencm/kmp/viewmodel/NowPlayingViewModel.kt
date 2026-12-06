@@ -158,40 +158,60 @@ data class FavoriteUiState(
     val local: Boolean = false,
 )
 
-data class DynamicCoverUiState(
-    val mediaId: String? = null,
-    val url: String? = null,
+internal data class DynamicCoverUiState(
+    private val artwork: LocalArtworkResolutionState? = null,
+    private val url: String? = null,
 ) {
-    fun urlFor(mediaId: String?): String? = url?.takeIf { this.mediaId == mediaId }
+    fun urlFor(media: MediaInfo?, occurrence: Long, currentArtwork: LocalArtworkResolutionState): String? =
+        url?.takeIf { artwork == currentArtwork && localArtworkAllowsDynamicCover(media, currentArtwork, occurrence) }
 }
 
+/** [media] is the original player metadata, never the copy with a local artwork URI. */
 internal data class LocalArtworkResolutionState(
-    val mediaId: String? = null,
+    val media: MediaInfo? = null,
+    val occurrence: Long = 0L,
     val pending: Boolean = false,
-    val active: Boolean = false,
-)
+    val localUri: String? = null,
+    val revision: Long = 0L,
+) {
+    fun localUriFor(media: MediaInfo?, occurrence: Long): String? =
+        localUri?.takeIf { !pending && media != null && media == this.media && occurrence == this.occurrence }
+}
 
 internal fun localArtworkAllowsDynamicCover(
-    mediaId: String?,
+    media: MediaInfo?,
     state: LocalArtworkResolutionState,
+    occurrence: Long,
 ): Boolean =
-    mediaId != null &&
-        (state.mediaId != mediaId || (!state.pending && !state.active))
+    media != null && media == state.media && occurrence == state.occurrence &&
+        !state.pending && state.localUri == null
 
 internal fun completeLocalArtworkResolutionState(
     state: LocalArtworkResolutionState,
-    mediaId: String,
-    active: Boolean,
+    request: LocalArtworkResolutionState,
+    localUri: String?,
 ): LocalArtworkResolutionState =
-    if (state.mediaId == mediaId && state.pending) {
-        LocalArtworkResolutionState(
-            mediaId = mediaId,
-            pending = false,
-            active = active,
-        )
-    } else {
-        state
+    if (state == request && state.pending) state.copy(pending = false, localUri = localUri) else state
+
+internal suspend fun withTemporaryLocalArtworkUri(
+    dispatcher: CoroutineDispatcher,
+    resolve: suspend () -> String?,
+    release: (String) -> Unit,
+    use: suspend (String?) -> Unit,
+) {
+    var uri: String? = null
+    try {
+        withContext(dispatcher) {
+            // Own the result before switching back: prompt cancellation can discard the
+            // withContext result after the resolver has already created an object URL.
+            uri = resolve()?.takeIf(String::isNotBlank)
+        }
+        currentCoroutineContext().ensureActive()
+        use(uri)
+    } finally {
+        uri?.let(release)
     }
+}
 
 /**
  * Ported from the original Android NowPlayingViewModel.
@@ -341,6 +361,7 @@ class NowPlayingViewModel(
         (mediaId?.providerIdOrLegacy() ?: MusicProviderId.Legacy).displayName
 
     // ── Player state ──
+    /** Effective media for existing callers; use the player's original media to scope artwork. */
     val currentMedia = MutableStateFlow(player.currentMedia.value)
     val playerStatusRestoreState: StateFlow<PlayerStatusRestoreState> =
         mainViewModel.playerStatusRestoreState
@@ -410,17 +431,20 @@ class NowPlayingViewModel(
 
     // ── Artwork ──
     val useDynamicCover = MutableStateFlow(false)
-    val dynamicCoverUiState = MutableStateFlow(DynamicCoverUiState())
-    private val _localArtworkActive = MutableStateFlow(false)
-    val localArtworkActive: StateFlow<Boolean> = _localArtworkActive.asStateFlow()
-    private val localArtworkResolution = MutableStateFlow(LocalArtworkResolutionState())
-    private val _remoteArtworkUri = MutableStateFlow("")
-    val remoteArtworkUri: StateFlow<String> = _remoteArtworkUri.asStateFlow()
-    private var activeLocalArtworkUri: String? = null
+    internal val dynamicCoverUiState = MutableStateFlow(DynamicCoverUiState())
+    private val _localArtworkState = MutableStateFlow(player.currentMedia.value.let { media ->
+        LocalArtworkResolutionState(
+            media = media,
+            occurrence = player.playbackOccurrence.value,
+            pending = media != null,
+        )
+    })
+    internal val localArtworkState: StateFlow<LocalArtworkResolutionState> = _localArtworkState.asStateFlow()
 
     init {
         initLyricPreferences()
         initPlayerSync()
+        initLocalArtworkSync()
         initLyricSync()
         initFavoriteSync()
         initDynamicCoverPreference()
@@ -453,22 +477,12 @@ class NowPlayingViewModel(
         }
         scope.launch {
             player.currentMedia.collectLatest { media ->
+                if (player.currentMedia.value != media) return@collectLatest
                 // Advance before the first suspension: an A → B → A switch must reject the
                 // original A request even if its cancellation is delivered late.
                 val lyricGeneration = beginLyricRequest()
-                currentMedia.value = media
-                releaseActiveLocalArtwork()
-                if (media == null) {
-                    currentMedia.value = null
-                    clearLocalArtworkResolution()
-                } else {
-                    beginLocalArtworkResolution(media.id)
-                    // Dynamic-cover synchronization consumes this ViewModel flow. Publishing the
-                    // media only after its pending gate prevents it from observing the new song
-                    // without the matching local-artwork resolution state.
-                    currentMedia.value = media
-                }
-                _remoteArtworkUri.value = media?.artworkUri.orEmpty()
+                val localUri = localArtworkState.value.localUriFor(media, player.playbackOccurrence.value)
+                currentMedia.value = if (localUri != null) media?.copy(artworkUri = localUri) else media
                 songWikiFetchJob?.cancel()
                 songWikiFetchJob = null
                 songWikiRequestGeneration += 1
@@ -497,42 +511,8 @@ class NowPlayingViewModel(
                         preferLocal = localAudioAvailable,
                         requestGeneration = lyricGeneration,
                     )
-                    var unresolvedLocalArtwork: String? = null
-                    if (localAudioAvailable) {
-                        unresolvedLocalArtwork = withContext(Dispatchers.Default) {
-                            runCatching {
-                                localMediaAssets.resolveArtworkUri(checkNotNull(songId))
-                            }.getOrNull()
-                        }
-                    }
-                    try {
-                        currentCoroutineContext().ensureActive()
-                    } catch (cancelled: CancellationException) {
-                        unresolvedLocalArtwork?.let(localMediaAssets::releaseArtworkUri)
-                        throw cancelled
-                    }
-                    val resolvedArtwork = unresolvedLocalArtwork?.takeIf(String::isNotBlank)
-                    if (!completeLocalArtworkResolution(media.id, resolvedArtwork != null)) {
-                        resolvedArtwork?.let(localMediaAssets::releaseArtworkUri)
-                        return@collectLatest
-                    }
-                    val effectiveMedia = if (resolvedArtwork == null) {
-                        media
-                    } else {
-                        activeLocalArtworkUri = resolvedArtwork
-                        media.copy(artworkUri = resolvedArtwork)
-                    }
-                    currentMedia.value = effectiveMedia
-                    osMediaControls.updateMetadata(
-                        title = effectiveMedia.title,
-                        artist = effectiveMedia.artist,
-                        album = effectiveMedia.albumTitle,
-                        artworkUri = effectiveMedia.artworkUri,
-                        duration = effectiveMedia.duration,
-                    )
                 } else {
                     clearLyrics()
-                    osMediaControls.clear()
                     lyricSurface.clearFocus()
                 }
             }
@@ -545,6 +525,88 @@ class NowPlayingViewModel(
                 rebuildPlaylistFromTimeline(snapshot)
                 scheduleNextLyricPrefetch(snapshot)
             }
+        }
+    }
+
+    private fun initLocalArtworkSync() {
+        scope.launch {
+            var artworkRevision = 0L
+            combine(player.currentMedia, player.playbackOccurrence) { _, _ ->
+                player.currentMedia.value to player.playbackOccurrence.value
+            }.distinctUntilChanged().collectLatest { (media, occurrence) ->
+                if (!isArtworkSelectionCurrent(media, occurrence)) return@collectLatest
+                val pending = LocalArtworkResolutionState(media, occurrence, pending = media != null)
+                _localArtworkState.value = pending
+                publishArtworkMetadata(media)
+                if (media == null) return@collectLatest
+
+                val songId = neteaseSongId(media.id)?.takeIf { supports(media.id, ProviderCapability.DOWNLOAD) }
+                if (songId == null) {
+                    _localArtworkState.value = pending.copy(pending = false)
+                    return@collectLatest
+                }
+                withContext(Dispatchers.Default) { DownloadedSongsCache.ensureInitialized() }
+                if (!isArtworkSelectionCurrent(media, occurrence)) return@collectLatest
+                combine(
+                    DownloadedSongsCache.observeTrack(songId),
+                    localMediaAssets.observeArtworkChanges(songId),
+                ) { file, _ -> file }.collectLatest artwork@{ file ->
+                    if (!isArtworkSelectionCurrent(media, occurrence)) return@artwork
+                    val previous = _localArtworkState.value
+                    val request = pending.copy(revision = ++artworkRevision)
+                    _localArtworkState.value = request
+                    if (previous.localUri != null) publishArtworkMetadata(media)
+                    if (file == null) {
+                        _localArtworkState.value = request.copy(pending = false)
+                        return@artwork
+                    }
+                    withTemporaryLocalArtworkUri(
+                        dispatcher = Dispatchers.Default,
+                        resolve = {
+                            try {
+                                localMediaAssets.resolveArtworkUri(songId)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                null
+                            }
+                        },
+                        release = localMediaAssets::releaseArtworkUri,
+                    ) publish@{ uri ->
+                        if (!isArtworkSelectionCurrent(media, occurrence) || DownloadedSongsCache.snapshot()[songId] != file) {
+                            return@publish
+                        }
+                        val state = _localArtworkState.value
+                        val completed = completeLocalArtworkResolutionState(state, request, uri)
+                        if (completed === state) return@publish
+                        _localArtworkState.value = completed
+                        if (uri != null) {
+                            publishArtworkMetadata(media.copy(artworkUri = uri))
+                            // In the browser the URI is a leased object URL. This selection and
+                            // download own it until either changes or the ViewModel is cleared.
+                            awaitCancellation()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isArtworkSelectionCurrent(media: MediaInfo?, occurrence: Long): Boolean =
+        player.currentMedia.value == media && player.playbackOccurrence.value == occurrence
+
+    private fun publishArtworkMetadata(media: MediaInfo?) {
+        currentMedia.value = media
+        if (media == null) {
+            osMediaControls.clear()
+        } else {
+            osMediaControls.updateMetadata(
+                title = media.title,
+                artist = media.artist,
+                album = media.albumTitle,
+                artworkUri = media.artworkUri,
+                duration = player.duration.value.takeIf { it > 0L } ?: media.duration,
+            )
         }
     }
 
@@ -726,56 +788,28 @@ class NowPlayingViewModel(
 
     private fun initDynamicCoverSync() {
         scope.launch {
-            combine(
-                currentMedia,
-                mainViewModel.uid,
-                useDynamicCover,
-                localArtworkResolution,
-            ) { media, uid, enabled, localArtworkState ->
-                DynamicCoverRequest(
-                    mediaId = media?.id,
-                    uid = uid,
-                    enabled = enabled,
-                    localArtworkAllowsDynamicCover = localArtworkAllowsDynamicCover(
-                        media?.id,
-                        localArtworkState,
-                    ),
-                )
-            }
-                .distinctUntilChanged()
-                .collectLatest { request ->
-                    val mediaId = request.mediaId
-                    val uid = request.uid
-                    val enabled = request.enabled
-                    dynamicCoverUiState.value = DynamicCoverUiState(mediaId = mediaId)
-                    val songId = neteaseSongId(mediaId)
-                        ?.takeIf { supports(mediaId, ProviderCapability.DYNAMIC_COVER) }
-                    if (
-                        !enabled ||
-                        !request.localArtworkAllowsDynamicCover ||
-                        uid <= 0 ||
-                        songId == null
-                    ) return@collectLatest
-
-                    val url = withContext(Dispatchers.Default) {
-                        repo.getSongDynamicCoverUrl(songId)
-                    }
-                    if (
-                        useDynamicCover.value &&
-                        localArtworkAllowsDynamicCover(
-                            mediaId,
-                            localArtworkResolution.value,
-                        ) &&
-                        mainViewModel.uid.value == uid &&
-                        currentMedia.value?.id == mediaId &&
-                        player.currentMedia.value?.id == mediaId
-                    ) {
-                        dynamicCoverUiState.value = DynamicCoverUiState(
-                            mediaId = mediaId,
-                            url = url,
-                        )
-                    }
+            combine(localArtworkState, mainViewModel.uid, useDynamicCover) { artwork, uid, enabled ->
+                DynamicCoverRequest(artwork, uid, enabled)
+            }.distinctUntilChanged().collectLatest { (artwork, uid, enabled) ->
+                val media = artwork.media
+                val occurrence = artwork.occurrence
+                if (localArtworkState.value != artwork || !isArtworkSelectionCurrent(media, occurrence)) {
+                    return@collectLatest
                 }
+                dynamicCoverUiState.value = DynamicCoverUiState()
+                val songId = neteaseSongId(media?.id)?.takeIf { supports(media?.id, ProviderCapability.DYNAMIC_COVER) }
+                if (!enabled || uid <= 0 || songId == null || !localArtworkAllowsDynamicCover(media, artwork, occurrence)) {
+                    return@collectLatest
+                }
+
+                val url = withContext(Dispatchers.Default) { repo.getSongDynamicCoverUrl(songId) }
+                currentCoroutineContext().ensureActive()
+                if (useDynamicCover.value && mainViewModel.uid.value == uid &&
+                    isArtworkSelectionCurrent(media, occurrence) && localArtworkState.value == artwork
+                ) {
+                    dynamicCoverUiState.value = DynamicCoverUiState(artwork, url)
+                }
+            }
         }
     }
 
@@ -1360,38 +1394,9 @@ class NowPlayingViewModel(
         commentsFetchJob?.cancel()
         songWikiFetchJob?.cancel()
         favoriteActionJob?.cancel()
-        releaseActiveLocalArtwork()
         scope.cancel()
-    }
-
-    private fun releaseActiveLocalArtwork() {
-        activeLocalArtworkUri?.let(localMediaAssets::releaseArtworkUri)
-        activeLocalArtworkUri = null
-    }
-
-    private fun beginLocalArtworkResolution(mediaId: String) {
-        localArtworkResolution.value = LocalArtworkResolutionState(
-            mediaId = mediaId,
-            pending = true,
-        )
-        _localArtworkActive.value = false
-    }
-
-    private fun clearLocalArtworkResolution() {
-        localArtworkResolution.value = LocalArtworkResolutionState()
-        _localArtworkActive.value = false
-    }
-
-    private fun completeLocalArtworkResolution(
-        mediaId: String,
-        active: Boolean,
-    ): Boolean {
-        val current = localArtworkResolution.value
-        val completed = completeLocalArtworkResolutionState(current, mediaId, active)
-        if (completed === current) return false
-        localArtworkResolution.value = completed
-        _localArtworkActive.value = completed.active
-        return true
+        _localArtworkState.value = LocalArtworkResolutionState()
+        dynamicCoverUiState.value = DynamicCoverUiState()
     }
 
     private data class LyricNotificationPayload(
@@ -1405,10 +1410,9 @@ class NowPlayingViewModel(
     )
 
     private data class DynamicCoverRequest(
-        val mediaId: String?,
+        val artwork: LocalArtworkResolutionState,
         val uid: Long,
         val enabled: Boolean,
-        val localArtworkAllowsDynamicCover: Boolean,
     )
 }
 

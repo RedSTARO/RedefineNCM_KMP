@@ -54,11 +54,15 @@ import com.leejlredstar.redefinencm.kmp.transition.AnalysisLocalAudio
 import com.leejlredstar.redefinencm.kmp.transition.BeatModelLoader
 import com.leejlredstar.redefinencm.kmp.transition.ProviderAnalysisUrlResolver
 import com.leejlredstar.redefinencm.kmp.data.NeteasePlaylistHints
+import com.leejlredstar.redefinencm.kmp.data.explicitBpm
+import com.leejlredstar.redefinencm.kmp.transition.LocalTrackIntroDecoder
+import com.leejlredstar.redefinencm.kmp.transition.PlaybackTempoSource
 import com.leejlredstar.redefinencm.kmp.transition.SmartPlaylistService
 import com.leejlredstar.redefinencm.kmp.transition.SongTransitionCoordinator
 import com.leejlredstar.redefinencm.kmp.transition.TrackAnalyzer
 import com.leejlredstar.redefinencm.kmp.transition.TrackEndsDecoder
 import com.leejlredstar.redefinencm.kmp.transition.UnavailableBeatModelLoader
+import com.leejlredstar.redefinencm.kmp.util.DownloadedSongsCache
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import com.leejlredstar.redefinencm.kmp.util.SettingKeys
 import com.leejlredstar.redefinencm.kmp.viewmodel.LoginViewModel
@@ -307,6 +311,16 @@ val sharedModule = module {
     // The restorer starts this alongside the reporter before publishing the restored queue.
     single { SongTransitionCoordinator(get(), get(), get()) }
     single { SmartPlaylistService(get(), NeteasePlaylistHints(get<Repository>()::getSongWikiSummary)) }
+    single {
+        val repository = get<Repository>()
+        PlaybackTempoSource(
+            analyzer = get(),
+            localAudio = getOrNull(),
+            localDecoder = getOrNull<TrackEndsDecoder>() as? LocalTrackIntroDecoder,
+            catalogBpm = { id -> repository.getSongWikiSummary(id)?.explicitBpm() },
+            downloadedTrack = DownloadedSongsCache::observeTrack,
+        )
+    }
 
     // ViewModels
     // One login page per provider; the provider is the injection parameter.

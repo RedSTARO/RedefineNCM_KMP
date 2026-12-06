@@ -11,12 +11,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import coil3.SingletonImageLoader
 import coil3.compose.LocalPlatformContext
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import com.leejlredstar.redefinencm.kmp.util.materialArtworkSeedsFromCoilImage
 import com.materialkolor.hct.Hct
 import com.materialkolor.palettes.TonalPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 @Immutable
@@ -62,57 +66,88 @@ private fun Hct?.backdropTone(tone: Int, chromaLimit: Double): Color = Color(
 
 /** Null while the current cover loads. Missing or achromatic artwork has a neutral palette. */
 @Composable
-internal fun rememberAmllArtworkPalette(artworkUri: String?, fallbackUri: String? = null): AmllArtworkPalette? {
-    val primary = artworkUri?.takeIf(String::isNotBlank)
-    val fallback = fallbackUri?.takeIf { it.isNotBlank() && it != primary }
+internal fun rememberAmllArtworkPalette(
+    artworkUri: String?,
+    fallbackUri: String? = null,
+    selection: AmllArtworkSelection? = null,
+): AmllArtworkPalette? {
+    val candidates = remember(artworkUri, fallbackUri, selection) {
+        listOfNotNull(artworkUri, fallbackUri).filter(String::isNotBlank).distinct()
+            .map { amllArtworkKey(it, selection) }
+    }
     val context = LocalPlatformContext.current
     val loader = SingletonImageLoader.get(context)
-    var palette by remember(loader, primary, fallback) {
-        val uri = primary ?: fallback
-        mutableStateOf(if (uri == null) FallbackArtwork else BackdropPaletteCache[uri])
+    var palette by remember(loader, selection?.occurrence, candidates) {
+        val first = candidates.firstOrNull()
+        mutableStateOf(if (first == null) FallbackArtwork else paletteCache.peek(first))
     }
-    LaunchedEffect(loader, primary, fallback) {
-        if (palette != null) return@LaunchedEffect
-        for (uri in listOfNotNull(primary, fallback)) {
-            val cached = BackdropPaletteCache[uri]
-            if (cached != null) {
-                palette = cached
-                return@LaunchedEffect
-            }
-            // The background needs colors, not a second full-resolution copy of the cover.
-            val request = ImageRequest.Builder(context).data(uri).size(128).build()
-            val image = (loader.execute(request) as? SuccessResult)?.image ?: continue
-            val extracted = withContext(Dispatchers.Default) {
+    LaunchedEffect(loader, selection?.occurrence, candidates) {
+        palette = paletteCache.load(candidates) { cover ->
+            // Local sidecars can be replaced in place. Avoid reusing Coil pixels keyed only by URI;
+            // the small palette cache already reuses their colors for the current selection.
+            val request = ImageRequest.Builder(context).data(cover.uri).size(128).apply {
+                if (cover.local) {
+                    memoryCachePolicy(CachePolicy.DISABLED)
+                    diskCachePolicy(CachePolicy.DISABLED)
+                }
+            }.build()
+            val image = (loader.execute(request) as? SuccessResult)?.image ?: return@load null
+            withContext(Dispatchers.Default) {
                 materialArtworkSeedsFromCoilImage(image)?.let(::amllArtworkPalette)
-            } ?: continue
-            // Cache under the successful URI, never under a local file that failed to load.
-            BackdropPaletteCache.put(uri, extracted)
-            palette = extracted
-            return@LaunchedEffect
-        }
-        palette = FallbackArtwork
+            }
+        } ?: FallbackArtwork
     }
     return palette
 }
 
 /** While the next cover loads, keep the old colors instead of flashing the neutral fallback. */
 @Composable
-internal fun rememberDisplayedAmllPalette(palette: AmllArtworkPalette?): AmllArtworkPalette {
+internal fun rememberDisplayedAmllPalette(palette: AmllArtworkPalette?, keepWhileLoading: Boolean): AmllArtworkPalette {
     var last by remember { mutableStateOf(FallbackArtwork) }
     SideEffect { if (palette != null) last = palette }
-    return palette ?: last
+    return palette ?: if (keepWhileLoading) last else FallbackArtwork
 }
 
+internal data class AmllArtworkSelection(val occurrence: Long, val revision: Long = 0L)
+
+internal data class AmllArtworkKey(val uri: String, val local: Boolean, val selection: AmllArtworkSelection?)
+
+internal fun amllArtworkKey(uri: String, selection: AmllArtworkSelection?): AmllArtworkKey {
+    val local = uri.startsWith("file:") || uri.startsWith("content:") || uri.startsWith("blob:")
+    return AmllArtworkKey(uri, local, selection.takeIf { local })
+}
+
+private val paletteCache = BackdropPaletteCache()
+
 /** Small UI-thread cache shared by both routes and the outgoing/incoming sides of a song blend. */
-private object BackdropPaletteCache {
-    private const val MaxEntries = 64
-    private val entries = LinkedHashMap<String, AmllArtworkPalette>()
+internal class BackdropPaletteCache {
+    private val entries = LinkedHashMap<AmllArtworkKey, AmllArtworkPalette>()
 
-    operator fun get(uri: String): AmllArtworkPalette? = entries[uri]
+    // Read only in composition. Access order and insertions are updated by the effect.
+    fun peek(key: AmllArtworkKey): AmllArtworkPalette? = entries[key]
 
-    fun put(uri: String, palette: AmllArtworkPalette) {
-        entries.remove(uri)
-        entries[uri] = palette
-        if (entries.size > MaxEntries) entries.remove(entries.keys.first())
+    suspend fun load(
+        candidates: List<AmllArtworkKey>,
+        extract: suspend (AmllArtworkKey) -> AmllArtworkPalette?,
+    ): AmllArtworkPalette? {
+        for (key in candidates) {
+            currentCoroutineContext().ensureActive()
+            val palette = entries.remove(key) ?: try {
+                extract(key)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            currentCoroutineContext().ensureActive()
+            // Don't cache an unversioned local URI (e.g. a blend's non-current side), or store
+            // a fallback result under the failed primary key.
+            if (!key.local || key.selection != null) {
+                entries[key] = palette
+                if (entries.size > 64) entries.remove(entries.keys.first())
+            }
+            return palette
+        }
+        return null
     }
 }
