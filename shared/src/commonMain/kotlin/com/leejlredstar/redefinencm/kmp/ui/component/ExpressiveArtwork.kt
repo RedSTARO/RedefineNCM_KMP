@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.Image
 import coil3.compose.AsyncImage
@@ -44,6 +45,8 @@ fun ExpressiveArtwork(
     contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     contentScale: ContentScale = ContentScale.Crop,
     placeholderIcon: ImageVector = AppIcons.MusicNote,
+    /** Scale the fallback glyph with the surface: a small row tile and a hero panel differ. */
+    placeholderIconSize: Dp = 28.dp,
     pressInteractionSource: InteractionSource? = null,
     morphPair: ExpressiveMorphPair = ExpressiveMorphPair.ArtworkBloom,
     onImageLoaded: (Image) -> Unit = {},
@@ -69,7 +72,7 @@ fun ExpressiveArtwork(
             Icon(
                 imageVector = placeholderIcon,
                 contentDescription = null,
-                modifier = Modifier.size(28.dp),
+                modifier = Modifier.size(placeholderIconSize),
             )
             AsyncImage(
                 model = model,

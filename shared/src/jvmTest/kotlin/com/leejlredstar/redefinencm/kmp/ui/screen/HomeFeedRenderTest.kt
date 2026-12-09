@@ -54,7 +54,7 @@ class HomeFeedRenderTest {
         withHome(feed, 1280, 850) {
             val png = capture("wide-light-records")
             assertHeroLayout(strings.dailyPicks, strings.playAll, strings.browseDailyPicks)
-            assertPrintedCovers(png, feed)
+            assertPaintedCovers(png, feed)
             val playlist = action(feed.playlists.first().name)
             val track = action(feed.tracks[1].title)
             assertTrue(playlist.boundsInRoot.right <= track.boundsInRoot.left, "Wide: shelf and opening tracks must occupy distinct columns")
@@ -76,7 +76,7 @@ class HomeFeedRenderTest {
         withHome(feed, 390, 800, dark = true) {
             val png = capture("compact-dark-records")
             assertHeroLayout(strings.dailyPicks, strings.playAll, strings.browseDailyPicks)
-            assertPrintedCovers(png, feed)
+            assertPaintedCovers(png, feed)
             reach(feed.playlists.first().name)
             tap(strings.viewAllRecommendedPlaylists)
             assertTrue(nodes(merged = false).any { it.config.contains(SemanticsProperties.IsDialog) })
@@ -92,7 +92,7 @@ class HomeFeedRenderTest {
     }
 
     @Test
-    fun draggingTheGalleryWidensTheSamePrintedSleeveBeforeItSnapsAndTapsItsId() {
+    fun draggingTheGalleryWidensTheSameCoverBeforeItSnapsAndTapsItsId() {
         val feed = HomeFeedFixtures.records
         val first = feed.playlists[0]
         val next = feed.playlists[1]
@@ -100,13 +100,13 @@ class HomeFeedRenderTest {
             settle()
             reach(first.name)
             val rail = galleryBounds()
-            val probe = GalleryPrint(next)
+            val probe = GalleryCover(next)
             val before = probe.measure(imageFrame("00-before"), rail, playlistButton(next, 1))
             val focal = playlistButton(first, 0).boundsInWindow
 
             // Move by a fraction of the *actual* large card. Send every in-between contact;
             // a single jumped Move can spend the whole drag merely crossing touch slop.
-            val held = linkedMapOf<String, PrintedMask>()
+            val held = linkedMapOf<String, PaintedCover>()
             dragGallery(rail, focal.width * 0.85f) { step ->
                 if (step % 2 == 0) {
                     val name = "${(step / 2).twoDigits()}-" + if (step == 10) "mid" else "drag"
@@ -135,7 +135,7 @@ class HomeFeedRenderTest {
             val late = interior.last()
             // A fixed-width card sliding out from behind a viewport edge cannot pass this.
             assertTrue(late.inkWidth - early.inkWidth >= 16 && late.hit.width - early.hit.width >= 16f,
-                "Same ${next.name} print and button must widen together while held: $interior")
+                "Same ${next.name} cover and button must widen together while held: $interior")
             assertTrue(after.inkWidth - before.inkWidth >= 24, "${next.name} didn't grow: $before -> $after")
             assertTrue(abs(after.hit.left - focal.left) <= 3f && abs(after.hit.width - focal.width) <= 3f,
                 "Release didn't snap ${next.name} to the former focal slot: ${after.hit} vs $focal")
@@ -147,7 +147,7 @@ class HomeFeedRenderTest {
     }
 
     @Test
-    fun compactSpineAndItsNeighborOpenTheirOwnRecordsAtTheirFacingEdges() {
+    fun compactPeekAndItsNeighborOpenTheirOwnPlaylistsAtTheirFacingEdges() {
         val feed = HomeFeedFixtures.records
         withHome(feed, 390, 800) {
             settle()
@@ -155,11 +155,11 @@ class HomeFeedRenderTest {
             val rail = galleryBounds()
             val image = imageFrame()
             val (neighbor, spine) = feed.playlists.slice(1..2).mapIndexed { i, item ->
-                GalleryPrint(item).measure(image, rail, playlistButton(item, i + 1))
+                GalleryCover(item).measure(image, rail, playlistButton(item, i + 1))
             }
-            // At density 1 the 48–56dp small keyline is a real, separately actionable print.
+            // At density 1 the 48–56dp small keyline is a real, separately actionable cover.
             assertTrue(spine.hit.width in 48f..56f && neighbor.hit.width > spine.hit.width,
-                "Expected a narrow spine next to its wider neighbor: $neighbor, $spine")
+                "Expected a narrow peek next to its wider neighbor: $neighbor, $spine")
             assertTrue(neighbor.hit.right <= spine.hit.left, "Named hit targets overlap: $neighbor, $spine")
             // Tap just INSIDE the facing painted/hit edges, rather than the much safer centers.
             tapAt(Offset(maxOf(spine.left.toFloat(), spine.hit.left) + 2f, spine.inkPoint.y))
@@ -169,7 +169,7 @@ class HomeFeedRenderTest {
     }
 
     @Test
-    fun reducedMotionScrollsEqualWidthPrintsDirectlyWithTheSameSpokenActions() {
+    fun reducedMotionScrollsEqualWidthCoversDirectlyWithTheSameSpokenActions() {
         val feed = HomeFeedFixtures.records
         val first = feed.playlists[0]
         val next = feed.playlists[1]
@@ -178,9 +178,9 @@ class HomeFeedRenderTest {
             reach(first.name)
             val rail = galleryBounds()
             val initial = imageFrame()
-            val full = GalleryPrint(first).measure(initial, rail, playlistButton(first, 0))
-            val probe = GalleryPrint(next)
-            val held = mutableListOf<PrintedMask>()
+            val full = GalleryCover(first).measure(initial, rail, playlistButton(first, 0))
+            val probe = GalleryCover(next)
+            val held = mutableListOf<PaintedCover>()
             // Start on the first card so its press ripple doesn't tint the second card's
             // reference inks. The drag itself still moves the entire rack under a real finger.
             dragGallery(rail, full.hit.width * 0.85f, startX = full.hit.right - 4f) { step ->
@@ -190,11 +190,11 @@ class HomeFeedRenderTest {
             }
             settle()
             val after = probe.measure(imageFrame(), rail, playlistButton(next, 1))
-            assertTrue(held.all { it.isInside(rail) }, "Need the entire print on screen, not a clipped edge: $held")
+            assertTrue(held.all { it.isInside(rail) }, "Need the entire cover on screen, not a clipped edge: $held")
             assertTrue(held.first().hit.left - held.last().hit.left > 24f, "Equal width alone isn't scrolling: $held")
             for (sample in held + after) {
                 assertTrue(abs(sample.inkWidth - full.inkWidth) <= 3 && abs(sample.hit.width - full.hit.width) <= 2f,
-                    "Reduced motion changed a sleeve's width: $sample vs $full")
+                    "Reduced motion changed a cover's width: $sample vs $full")
             }
             assertTrue(abs(after.hit.left - held.last().hit.left) <= 2f, "The paused finger release shouldn't snap")
             tapAt(after.inkPoint)
@@ -228,7 +228,7 @@ class HomeFeedRenderTest {
     }
 
     @Test
-    fun oneLongUnillustratedPlaylistRemainsAnOpenableLargeTypeRecordNotASpine() {
+    fun oneLongUnillustratedPlaylistRemainsAnOpenableLargeTypeCardNotAPeek() {
         val records = HomeFeedFixtures.records
         val only = records.playlists.first().copy(name = "Letters from the coast · A slow afternoon on the last ferry home", cover = "", plays = 0)
         withHome(records.copy(playlists = listOf(only)), 320, 780, fontScale = 1.6f,
@@ -240,7 +240,7 @@ class HomeFeedRenderTest {
             tap(only.name, inDialog = true)
             reach(only.name)
             val record = action(only.name)
-            assertTrue(record.boundsInWindow.width >= 200f, "A single record should not be a narrow spine")
+            assertTrue(record.boundsInWindow.width >= 200f, "A single playlist should not be a narrow peek")
             assertTrue(actions(strings.carouselScrollForward).isEmpty() && actions(strings.carouselScrollBack).isEmpty())
             val spoken = record.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().flatMap { it.lines() }
             assertTrue(only.name in spoken && strings.playlistPlays(compactCount(0L)) !in spoken)
@@ -272,7 +272,7 @@ class HomeFeedRenderTest {
         withHome(feed, 320, 780, dark = true, fontScale = 1.6f, language = LanguageSetting.EN) {
             val png = capture("narrow-dark-large-type-no-cover")
             assertHeroLayout(strings.dailyPicks, strings.playAll, strings.browseDailyPicks)
-            assertPrintedCovers(png, feed)
+            assertPaintedCovers(png, feed)
             reach(strings.playAll)
             tap(strings.playAll)
             reach(strings.browseDailyPicks)
@@ -539,29 +539,30 @@ private class HomeScene(
         fail("'$label' was not reachable in ${width}x$height")
     }
 
-    private fun artwork(): Rect = nodes(merged = false).single {
+    private fun artwork(): Rect? = nodes(merged = false).firstOrNull {
         it.config.getOrNull(SemanticsProperties.TestTag) == "home-feature-artwork"
-    }.boundsInRoot.also { assertFalse(it.isEmpty, "Zero-size feature artwork") }
+    }?.boundsInRoot?.also { assertFalse(it.isEmpty, "Zero-size feature artwork") }
 
     fun assertHeroLayout(title: String, vararg labels: String) {
         val heading = nodes(merged = false).single { it.hasLabel(title) && it.config.contains(SemanticsProperties.Heading) }
+        // The recognition edition has no cover; the copy then owns the whole feature.
         val art = artwork()
         val copy = listOf(heading.boundsInRoot) + labels.map { action(it).boundsInRoot }
         for ((index, rect) in copy.withIndex()) {
             assertFalse(rect.isEmpty, "Zero-size feature text or action: $rect")
-            assertFalse(rect.overlaps(art), "Feature text/action $rect overlaps artwork $art")
+            if (art != null) assertFalse(rect.overlaps(art), "Feature text/action $rect overlaps artwork $art")
             copy.take(index).forEach { assertFalse(it.overlaps(rect), "Feature labels/actions overlap: $it, $rect") }
         }
     }
 
-    fun assertPrintedCovers(file: File, feed: HomeFeedState) {
+    fun assertPaintedCovers(file: File, feed: HomeFeedState) {
         val image = assertNotNull(ImageIO.read(file))
         fun inksIn(rect: Rect) = buildSet {
             for (y in rect.top.toInt() until rect.bottom.toInt() step 2) {
                 for (x in rect.left.toInt() until rect.right.toInt() step 2) add(image.getRGB(x, y) and 0xFFFFFF)
             }
         }
-        val inks = inksIn(artwork())
+        val inks = inksIn(assertNotNull(artwork(), "No feature artwork in ${file.name}"))
         assertTrue(inks.size > 8, "Blank sleeve in ${file.name}")
         val hasImage = feed.tracks.any { it.artworkUri.isNotBlank() }
         for (ink in listOf(HomeFeedFixtures.SKY, HomeFeedFixtures.WATER)) {
@@ -571,8 +572,9 @@ private class HomeScene(
             val shelf = feed.playlists.first()
             val cover = ImageIO.read(File(shelf.cover))
             // This is a second, different Coil request. Do not accept a loaded hero above a shelf
-            // that is still placeholders. Sample interior pixels of that original local print.
-            val expected = listOf(cover.getRGB(50, 50), cover.getRGB(50, 175)).map { it and 0xFFFFFF }
+            // that is still placeholders. Sample the upper interior of that original local print:
+            // the bottom of a gallery card carries the adaptive title scrim by design.
+            val expected = listOf(cover.getRGB(50, 50), cover.getRGB(50, 120)).map { it and 0xFFFFFF }
             val shelfInks = inksIn(action(shelf.name).boundsInRoot)
             assertTrue(expected.all { it in shelfInks }, "Unpainted playlist cover '${shelf.name}' in ${file.name}")
         }

@@ -16,7 +16,7 @@ import androidx.compose.foundation.layout.onConsumedWindowInsetsChanged
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -197,17 +197,17 @@ internal fun HomeFeedContent(
                 ),
             ) {
                 item(key = "masthead") {
-                    HomeMasthead(state, measure >= 600.dp, onOpenSearch, onOpenMy, searchEntryModifier)
+                    HomeMasthead(state, measure >= 720.dp, onOpenSearch, onOpenMy, searchEntryModifier)
                 }
                 item(key = "feature") {
-                    HomeListeningFeature(
+                    HomeDailyPicksFeature(
                         tracks = if (hasPicks) state.tracks else emptyList(),
                         fromCache = hasPicks && state.songsFromCache,
                         refreshing = state.accountLoading,
                         short = short,
                         onPrimary = if (hasPicks) onPlayAll else onOpenRecognition,
                         onBrowse = onOpenDailySongs,
-                        modifier = Modifier.padding(top = if (short) 8.dp else 16.dp),
+                        modifier = Modifier.padding(top = if (short) 12.dp else 20.dp),
                     )
                 }
                 if (state.signedOut) {
@@ -254,13 +254,13 @@ private fun HomeShelves(
             val error = state.songsError.takeIf { state.accountError == null }
             when {
                 state.tracks.isNotEmpty() -> {
-                    HomeTrackList(state.tracks, state.currentId, state.playing, onTrack, onBrowse)
+                    HomeOpeningTracks(state.tracks, state.currentId, state.playing, onTrack, onBrowse)
                     if (error != null) HomeRefreshFailure(error, onRetry)
                     HomeRecognitionLink(onRecognition)
                 }
                 error != null -> HomeNotice(strings.dailyPicksLoadFailed, error, AppIcons.ErrorOutline, strings.retry, onRetry, error = true)
                 state.songsLoading -> ExpressiveLoadingState(strings.dailyPicksLoading, Modifier.homeControl())
-                else -> HomeNotice(strings.dailyPicksEmpty, null, AppIcons.Album, strings.reload, onRetry)
+                else -> HomeNotice(strings.dailyPicksEmpty, null, AppIcons.MusicNote, strings.reload, onRetry)
             }
         }
     }
@@ -281,21 +281,35 @@ private fun HomeShelves(
 private fun HomeMasthead(
     state: HomeFeedState, wide: Boolean, onSearch: () -> Unit, onProfile: () -> Unit, searchEntryModifier: Modifier,
 ) {
-    Row(
-        Modifier.fillMaxWidth().homeControl(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (wide) {
-            Text(
-                strings.forYou, modifier = Modifier.weight(1f).semantics { heading() },
-                style = MaterialTheme.typography.titleLargeEmphasized, color = MaterialTheme.colorScheme.onSurface,
+    val profileLabel = state.nickname?.takeIf(String::isNotBlank)?.let(strings::openUserProfile) ?: strings.me
+    val title: @Composable (Modifier) -> Unit = { slot ->
+        Text(
+            text = strings.forYou,
+            modifier = slot.semantics { heading() },
+            style = MaterialTheme.typography.headlineMediumEmphasized,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+    val profile: @Composable () -> Unit = {
+        Surface(
+            onClick = onProfile, shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.size(48.dp).semantics { role = Role.Button; contentDescription = profileLabel },
+        ) {
+            ExpressiveArtwork(
+                model = state.avatarUrl, contentDescription = null, modifier = Modifier.padding(4.dp).fillMaxSize(),
+                shape = CircleShape,
+                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer, placeholderIcon = AppIcons.Person,
+                placeholderIconSize = 22.dp,
             )
         }
-        val searchWidth = if (wide) Modifier.widthIn(max = 360.dp).fillMaxWidth() else Modifier.weight(1f)
+    }
+    val search: @Composable (Modifier) -> Unit = { slot ->
         Surface(
             onClick = onSearch, shape = CircleShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh, contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = searchWidth.then(searchEntryModifier).semantics { role = Role.Button },
+            modifier = slot.then(searchEntryModifier).semantics { role = Role.Button },
         ) {
             // This geometry is shared with the flight to the actual Search editor.
             Row(
@@ -306,16 +320,28 @@ private fun HomeMasthead(
                 Text(SearchPlaceholder, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        val profileLabel = state.nickname?.takeIf(String::isNotBlank)?.let(strings::openUserProfile) ?: strings.me
-        Surface(
-            onClick = onProfile, shape = CircleShape,
-            modifier = Modifier.size(48.dp).semantics { role = Role.Button; contentDescription = profileLabel },
-        ) {
-            ExpressiveArtwork(
-                model = state.avatarUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), shape = CircleShape,
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer, placeholderIcon = AppIcons.Person,
-            )
+    }
+    if (wide) {
+        BoxWithConstraints(Modifier.fillMaxWidth().homeControl()) {
+            // Keep the title readable first: a fixed 420 dp field would squeeze it to one word
+            // on a pane that is only just wide enough, so the field grows with the window.
+            val searchWidth = (maxWidth * 0.42f).coerceIn(260.dp, 420.dp)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                title(Modifier.weight(1f))
+                search(Modifier.width(searchWidth))
+                profile()
+            }
+        }
+    } else {
+        Column(Modifier.fillMaxWidth().homeControl(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                title(Modifier.weight(1f))
+                profile()
+            }
+            search(Modifier.fillMaxWidth())
         }
     }
 }

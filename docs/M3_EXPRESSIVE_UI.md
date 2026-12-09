@@ -36,7 +36,7 @@ precedence over every layout choice.
 
 | Routes | Focus / narrow-to-wide behavior |
 | --- | --- |
-| For You | A two-part record jacket pairs an illustrated pressing with one main action: Play All when Daily Picks has tracks, Identify a Song otherwise. Loaded cover art replaces the printed insert; with no image the illustration is complete, not a loading tile. In a narrow pane the print sits above the label, on a wide one they share a spread. The playlist gallery uses Material's multi-browse keylines: printed covers open and narrow with the gesture. Title and plays sit on a solid index label rather than over the image. A spine keeps its number; the whole visible sleeve opens the playlist. Reduced motion uses equally sized sleeves and direct paging. Its companion track list previews the first three picks in order; Browse opens the whole list. These sections sit beside each other only when both are readable. Account recovery and cached results never block search or recognition. |
+| For You | A masthead ("For You" in `headlineMediumEmphasized`, a round profile target) leads with the search pill, which connects to the Search editor with the container transform. The Daily Picks feature puts the first pick's real cover beside a `displayMediumEmphasized` title on wide panes and above a `displaySmallEmphasized` title on compact ones; one filled Play All action leads, Browse is a text action, and the cover is a real image or a tonal placeholder — never a stand-in illustration. The feature takes its accent from its own cover while the rest of the page keeps the playing-cover scheme. When no picks are playable the feature becomes a single tonal recognition panel with Identify a Song as its main action. The recommendation gallery is a Material multi-browse carousel of real covers: the open cover carries its title and play count on a measured scrim, and a smaller keyline keeps only the title it can hold, or none at all when it is a peek. Its section header offers desktop arrows, Shift-wheel paging and a complete list in a dialog; reduced motion replaces the keyline morph with equal-width cards and direct paging. The opening track list previews the first three picks in the app's segmented row language with cover thumbnails, a playing equalizer and a spoken play state; its heading opens the whole list. These sections sit beside each other only when both are readable. Account recovery and cached results never block search or recognition. |
 | Search | When the Home pill is visible, switching between Home and Search connects it to the pinned editor with a container transform. Only the pill or an explicit search shortcut requests the keyboard. The editable field itself is laid out at its final bounds; the IME resizes only the scrollable body. |
 | Me | Keep cached identity and level visible, bound the profile wallpaper, and place device shortcuts before playlist groups. |
 | Daily Picks, playlist, album, artist | Give cover art, metadata and primary actions an adaptive header, with a smaller presentation in short windows. The playlist split button keeps Play All primary and opens Download All and Save as Local Playlist where available. |
@@ -56,8 +56,9 @@ The [compact dark edition](previews/home/compact-dark-records.png) and the
 [wide light edition](previews/home/wide-light-records.png) show the actual Compose feed,
 not a mockup. They use fictional records, original offline cover images and no account.
 The [gallery drag and snap](previews/home/gallery-swipe.gif) is a slowed crop from the same
-running UI. Watch the flower cover open into a readable index card while its neighbour narrows.
-Regenerate the frames with `./gradlew :shared:jvmTest --tests '*HomeFeedRenderTest'`, then
+running UI. Watch the flower cover open from a peek into the focal cover while its title and
+play count arrive on the scrim. Regenerate the frames with
+`./gradlew :shared:jvmTest --tests '*HomeFeedRenderTest'`, then
 `python scripts/render_gallery_motion.py` (Pillow) for the GIF. Additional frames cover
 guest mode, no cover at 160% text, account failure and a short Japanese window.
 
@@ -67,14 +68,15 @@ guest mode, no cover at 160% text, account failure and a short Japanese window.
   Home, record the search field's container transform and its return. Check that the editor lands
   once and stays at the same bounds with the IME up or down. The draft, cursor and manual IME
   dismissal should survive resizing; a Home search opens the IME, a plain tab switch does not.
-- On Home, hold the primary action and check the record's response, then repeat with reduced
-  motion and a missing cover. Drag the playlist gallery partway: the very same sleeve should
-  widen, not just move. Its paper label adapts to the aperture without losing the accessible
-  name or touching its neighbour. Try desktop arrows, Shift-wheel and the complete vertical
-  list; with reduced motion the sleeves move directly at a fixed width. Open any opening track or the full daily
-  list. Scroll the feature behind the status bar and back: artwork bleeds through but controls
-  stay clear. `HomeFeedRenderTest` renders the actual feed with offline fixtures and saves its
-  review frames to `shared/build/reports/home-design/`.
+- On Home, hold Play All and check the button's response, then repeat with reduced motion and a
+  missing cover. Drag the playlist gallery partway: the very same cover should widen, not just
+  move, and its title and play count must arrive only when the keyline can hold them without
+  losing the accessible name or touching the neighbouring cover. Try desktop arrows,
+  Shift-wheel and the complete vertical list; with reduced motion the covers move directly at a
+  fixed width. Open any opening track or the full daily list. Scroll the feature behind the
+  status bar and back: artwork bleeds through but controls stay clear.
+  `HomeFeedRenderTest` renders the actual feed with offline fixtures and saves its review frames
+  to `shared/build/reports/home-design/`.
 - Use compact portrait, wide, short and narrow split-screen, and (on Android) a fold or hinge.
   Look for cut-off actions and double player entrances. Try light, dark, larger fonts and
   English, Chinese and Japanese. Keep a playlist, queue or editor open through a resize.
