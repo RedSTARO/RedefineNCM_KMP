@@ -727,6 +727,11 @@
     <string name="playbackSourcePlaylist">歌单「{playlistName}」</string>
     <string name="playlistCover">歌单封面</string>
     <string name="playlistSongCount">{count} 首歌曲</string>
+    <string name="searchInPlaylist">在歌单中搜索</string>
+    <string name="closeSearch">关闭搜索</string>
+    <string name="playlistSearchResultCount">找到 {count} 首歌曲</string>
+    <string name="playlistSearchNoMatches">没有找到匹配的歌曲</string>
+    <string name="playlistSearchNoMatchesHint">试试歌名、歌手或专辑名。</string>
     <string name="smartPlaylistTitle">智能编排</string>
     <string name="smartPlaylistExplain">使用当前歌单已加载的 {count} 首歌，最多新分析 {limit} 首。优先读取已下载的音频，否则读取标准音质音源。可以取消，原歌单不会改变。</string>
     <string name="smartPlaylistProgress">正在检查曲目：{done}/{total}</string>

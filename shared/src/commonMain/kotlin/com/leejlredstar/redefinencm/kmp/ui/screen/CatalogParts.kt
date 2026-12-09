@@ -127,6 +127,8 @@ internal fun CatalogPage(
     state: LazyListState = rememberLazyListState(),
     scrollToTopOnTitleClick: Boolean = false,
     barActions: @Composable RowScope.() -> Unit = {},
+    /** Content between the bar and the scrolling rows, such as a page's search field. */
+    pinnedContent: @Composable () -> Unit = {},
     overlay: @Composable BoxScope.() -> Unit = {},
     content: LazyListScope.() -> Unit,
 ) {
@@ -146,6 +148,7 @@ internal fun CatalogPage(
                 } else null,
                 actions = barActions,
             )
+            pinnedContent()
             // The list's height is finite here, unlike the constraints a lazy item receives.
             // Don't spend a short landscape/split-window viewport on an oversized cover.
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {

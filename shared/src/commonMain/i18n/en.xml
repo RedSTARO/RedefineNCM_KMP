@@ -782,6 +782,14 @@
         <one>{count} song</one>
         <other>{count} songs</other>
     </plural>
+    <string name="searchInPlaylist">Search this playlist</string>
+    <string name="closeSearch">Close search</string>
+    <plural name="playlistSearchResultCount" by="count">
+        <one>{count} matching song</one>
+        <other>{count} matching songs</other>
+    </plural>
+    <string name="playlistSearchNoMatches">No matching songs</string>
+    <string name="playlistSearchNoMatchesHint">Try a song title, artist or album name.</string>
     <string name="downloadAll">Download all</string>
     <string name="saveAsLocalPlaylist">Save as local playlist</string>
 

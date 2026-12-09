@@ -16,12 +16,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.SnackbarDuration
@@ -39,18 +42,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import coil3.Image
 import com.leejlredstar.amll.compose.rememberReducedMotionEnabled
+import com.leejlredstar.redefinencm.kmp.data.api.dto.SongDetailSongs
 import com.leejlredstar.redefinencm.kmp.i18n.UiText
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.i18n.text
@@ -64,9 +73,11 @@ import com.leejlredstar.redefinencm.kmp.ui.component.ExpressiveStatePanel
 import com.leejlredstar.redefinencm.kmp.ui.component.ExpressiveStateTone
 import com.leejlredstar.redefinencm.kmp.ui.component.LocalExpressivePageGutter
 import com.leejlredstar.redefinencm.kmp.ui.component.connectedListItemShape
+import com.leejlredstar.redefinencm.kmp.ui.component.rememberSaveableEditorText
 import com.leejlredstar.redefinencm.kmp.ui.icon.AppIcons
 import com.leejlredstar.redefinencm.kmp.ui.theme.ContentAccentPalette
 import com.leejlredstar.redefinencm.kmp.ui.theme.rememberArtworkAccent
+import com.leejlredstar.redefinencm.kmp.util.BackHandler
 import com.leejlredstar.redefinencm.kmp.util.PlatformSettings
 import com.leejlredstar.redefinencm.kmp.util.SettingKeys
 import com.leejlredstar.redefinencm.kmp.util.downloadQuality
@@ -106,6 +117,24 @@ fun PlaylistDetailScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var confirmDownloadAll by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var searchOpenRequest by remember { mutableStateOf(0) }
+    var lastFilter by rememberSaveable { mutableStateOf<String?>(null) }
+    val searchField = rememberSaveableEditorText()
+    val searchQuery = searchField.text.toString()
+    val filteredQuery = searchQuery.trim()
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+
+    fun closeSearch() {
+        searching = false
+        searchField.setTextAndPlaceCursorAtEnd("")
+        focusManager.clearFocus(force = true)
+        keyboard?.hide()
+    }
+    // Back leaves the filter before it leaves the playlist.
+    BackHandler(enabled = searching) { closeSearch() }
 
     val accountBinding by viewModel.accountBinding.collectAsState()
     LaunchedEffect(playlistId, accountBinding) {
@@ -136,6 +165,25 @@ fun PlaylistDetailScreen(
         viewModel.updatePlaylistPlaycount(playlistId)
     }
 
+    // Filtering keeps the playlist positions: a row found by search plays from that position in
+    // the whole playlist, not from a temporary search result list.
+    val visibleIndices = remember(songs, filteredQuery) {
+        if (filteredQuery.isEmpty()) {
+            songs.indices.toList()
+        } else {
+            songs.indices.filter { matchesPlaylistSearch(filteredQuery, songs[it]) }
+        }
+    }
+    // A new filter starts at its first row; returning from the player keeps the place.
+    LaunchedEffect(searching, filteredQuery) {
+        if (!searching) {
+            lastFilter = null
+        } else if (lastFilter != filteredQuery) {
+            lastFilter = filteredQuery
+            listState.requestScrollToItem(0)
+        }
+    }
+
     // The shared view model may already be refreshing or displaying another playlist when
     // a confirmation click arrives. Validate both the identity and the source snapshot again.
     val smartMix = rememberSmartPlaylistAction(
@@ -164,7 +212,54 @@ fun PlaylistDetailScreen(
         title = title,
         onBack = onBack,
         scaffoldPadding = scaffoldPadding,
+        state = listState,
         scrollToTopOnTitleClick = true,
+        barActions = {
+            if (searching || songs.isNotEmpty()) {
+                IconButton(
+                    onClick = {
+                        if (searching) {
+                            closeSearch()
+                        } else {
+                            searching = true
+                            searchOpenRequest++
+                        }
+                    },
+                ) {
+                    Icon(
+                        imageVector = if (searching) AppIcons.Clear else AppIcons.Search,
+                        contentDescription = if (searching) strings.closeSearch else strings.searchInPlaylist,
+                    )
+                }
+            }
+        },
+        pinnedContent = {
+            if (searching) {
+                val gutter = LocalExpressivePageGutter.current
+                Column(Modifier.fillMaxWidth()) {
+                    CatalogSearchField(
+                        state = searchField,
+                        placeholder = strings.searchInPlaylist,
+                        isActive = isActive,
+                        openRequest = searchOpenRequest,
+                        modifier = Modifier
+                            .padding(start = gutter, end = gutter, top = 8.dp, bottom = 4.dp)
+                            .widthIn(max = SearchEntryMaxWidth)
+                            .fillMaxWidth(),
+                    )
+                    if (filteredQuery.isNotEmpty()) {
+                        Text(
+                            text = strings.playlistSearchResultCount(visibleIndices.size),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .padding(start = gutter + 16.dp, end = gutter, bottom = 4.dp)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+                }
+            }
+        },
         overlay = {
             SnackbarHost(
                 hostState = snackbarHostState,
@@ -172,8 +267,10 @@ fun PlaylistDetailScreen(
             )
         },
     ) {
-        // With no metadata or tracks, let the loading/error state be the focus, not a placeholder hero.
-        if (playlist != null || songs.isNotEmpty()) {
+        // While filtering, the rows are the point of the page; its hero and extra panels return
+        // when the search closes. With no metadata or tracks, the loading/error state is the
+        // focus instead of a placeholder hero.
+        if (!searching && (playlist != null || songs.isNotEmpty())) {
             item(key = "playlist-header") {
                 PlaylistHeader(
                     coverUrl = cover,
@@ -191,12 +288,12 @@ fun PlaylistDetailScreen(
                 )
             }
         }
-        if (smartMix != null) {
+        if (!searching && smartMix != null) {
             item(key = "playlist-smart-mix") {
                 SmartPlaylistButton(smartMix, Modifier.padding(horizontal = LocalExpressivePageGutter.current))
             }
         }
-        if (hasCachedContent) {
+        if (!searching && hasCachedContent) {
             item(key = "playlist-cache-hint") {
                 ExpressiveCacheHint(
                     isRefreshing = loading,
@@ -204,7 +301,7 @@ fun PlaylistDetailScreen(
                 )
             }
         }
-        if (!loading && loadError == null && detailLoadError != null) {
+        if (!searching && !loading && loadError == null && detailLoadError != null) {
             item(key = "playlist-detail-error") {
                 ExpressiveStatePanel(
                     title = strings.playlistDetailsUnavailable,
@@ -243,24 +340,35 @@ fun PlaylistDetailScreen(
                     modifier = Modifier.padding(horizontal = LocalExpressivePageGutter.current),
                 )
             }
+            searching && visibleIndices.isEmpty() -> item(key = "playlist-search-empty") {
+                ExpressiveStatePanel(
+                    title = strings.playlistSearchNoMatches,
+                    message = strings.playlistSearchNoMatchesHint,
+                    icon = AppIcons.Search,
+                    actionLabel = strings.clearSearch,
+                    onAction = { searchField.setTextAndPlaceCursorAtEnd("") },
+                    modifier = Modifier.padding(horizontal = LocalExpressivePageGutter.current),
+                )
+            }
             else -> itemsIndexed(
-                items = songs,
-                key = { index, song -> "${song.id}:$index" },
-            ) { index, song ->
+                items = visibleIndices,
+                key = { _, songIndex -> "${songs[songIndex].id}:$songIndex" },
+            ) { position, songIndex ->
+                val song = songs[songIndex]
                 SongRow(
-                    index = index,
+                    index = position,
                     title = song.name,
                     artist = song.ar.joinToString(" / ") { it.name },
                     artworkUri = song.al.picUrl,
-                    shape = connectedListItemShape(index, songs.size),
-                    onClick = { playSong(index) },
+                    shape = connectedListItemShape(position, visibleIndices.size),
+                    onClick = { playSong(songIndex) },
                     songId = song.id,
                     accentColor = accent.color,
                     durationMs = song.dt,
                     album = song.al.name,
                     badge = songFeeBadge(song.fee),
                     actions = rememberSongRowActions(
-                        media = queueItems.getOrNull(index) ?: song.toMediaInfo(playlistId.toString()),
+                        media = queueItems.getOrNull(songIndex) ?: song.toMediaInfo(playlistId.toString()),
                         neteaseSong = song,
                         playlistId = playlistId,
                     ),
@@ -301,6 +409,22 @@ fun PlaylistDetailScreen(
 
 internal fun playlistSourceLabel(name: String?): UiText? =
     name?.takeIf { it.isNotBlank() }?.let { playlistName -> UiText { it.playbackSourcePlaylist(playlistName) } }
+
+/**
+ * A playlist filter matches when every whitespace-separated term of [query] appears in the
+ * song's title, one of its artist names or its album name, ignoring case. An empty query
+ * matches everything, so the caller can use one predicate for a blank field.
+ */
+internal fun matchesPlaylistSearch(query: String, song: SongDetailSongs): Boolean {
+    val terms = query.trim().split(' ', '\t', '\n', '\r', '\u3000').filter { it.isNotEmpty() }
+    if (terms.isEmpty()) return true
+    val artists = song.ar.joinToString(" ") { it.name }
+    return terms.all { term ->
+        song.name.contains(term, ignoreCase = true) ||
+            artists.contains(term, ignoreCase = true) ||
+            song.al.name.contains(term, ignoreCase = true)
+    }
+}
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable

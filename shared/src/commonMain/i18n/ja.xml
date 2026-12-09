@@ -727,6 +727,11 @@
     <string name="playbackSourcePlaylist">プレイリスト「{playlistName}」</string>
     <string name="playlistCover">プレイリストのカバー</string>
     <string name="playlistSongCount">{count}曲</string>
+    <string name="searchInPlaylist">このプレイリストを検索</string>
+    <string name="closeSearch">検索を閉じる</string>
+    <string name="playlistSearchResultCount">一致する曲：{count}曲</string>
+    <string name="playlistSearchNoMatches">一致する曲がありません</string>
+    <string name="playlistSearchNoMatchesHint">曲名・アーティスト名・アルバム名で試してください。</string>
     <string name="smartPlaylistTitle">スマート曲順</string>
     <string name="smartPlaylistExplain">読み込み済みの {count} 曲を並べ替え、最大 {limit} 曲の音声を新たに解析します。ダウンロード済みの音声を優先し、なければ標準音質を使用します。元のプレイリストは変わりません。</string>
     <string name="smartPlaylistProgress">曲を確認中：{done}/{total}</string>
