@@ -30,6 +30,30 @@ class NativeAmllScreenTest {
     }
 
     @Test
+    fun lyricsReclaimOnlyTheUnobstructedPartOfTheNavigationBar() {
+        assertEquals(16, amllNavigationBarOverlap(safeBottom = 16, chromeBottom = 16, obstructedBottom = 0))
+        assertEquals(0, amllNavigationBarOverlap(safeBottom = 16, chromeBottom = 16, obstructedBottom = 16))
+        // A keyboard or any taller obstruction leaves the lyrics inside the safe pane.
+        assertEquals(0, amllNavigationBarOverlap(safeBottom = 300, chromeBottom = 16, obstructedBottom = 0))
+        assertEquals(0, amllNavigationBarOverlap(safeBottom = 40, chromeBottom = 16, obstructedBottom = 0))
+        assertEquals(0, amllNavigationBarOverlap(safeBottom = 0, chromeBottom = 0, obstructedBottom = 0))
+    }
+
+    @Test
+    fun lyricViewportCanAlsoRunToTheNavigationBar() {
+        val pane = IntRect(82, 0, 1_100, 510)
+        assertEquals(
+            pane.copy(top = -77, bottom = 526),
+            amllLyricViewport(pane, 77, fold = null, navigationBarOverlap = 16),
+        )
+        val lower = pane.translate(IntOffset(0, 530))
+        assertEquals(
+            lower.copy(bottom = 1_056),
+            amllLyricViewport(lower, 77, fold = null, navigationBarOverlap = 16),
+        )
+    }
+
+    @Test
     fun lyricExtensionDoesNotCrossAnOpaqueHingeAboveTheSafePane() {
         val pane = IntRect(0, 0, 400, 795)
         val origin = IntOffset(0, 77)

@@ -146,8 +146,8 @@ internal fun LandscapeNowPlayingLayout(
         val bottom = (lyricPaneHeight * 0.025f).coerceIn(4.dp, 24.dp)
         val topOverlap = with(density) { (panes.lyrics.top - lyricViewport.top).toDp() }
         // Place the expanded viewport in the full window, not inside a clipped safe-area parent.
-        lyrics(topOverlap, Modifier.inPlaybackPane(lyricViewport.translate(safeOrigin))
-            .padding(bottom = bottom + PlayerButtonSize))
+        // The words run behind the system bars and the footer, like any other player chrome.
+        lyrics(topOverlap, Modifier.inPlaybackPane(lyricViewport.translate(safeOrigin)))
         Box(Modifier.inPlaybackPane(panes.lyrics.translate(safeOrigin))) {
             Row(Modifier.align(Alignment.BottomEnd).padding(bottom = bottom)) {
                 LandscapeIconButton(

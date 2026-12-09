@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import com.leejlredstar.redefinencm.kmp.i18n.strings
 import com.leejlredstar.redefinencm.kmp.ui.amll.amllLyricViewport
+import com.leejlredstar.redefinencm.kmp.ui.amll.amllNavigationBarOverlap
 import com.leejlredstar.redefinencm.kmp.ui.amll.amllStatusBarOverlap
 import com.leejlredstar.redefinencm.kmp.ui.theme.DarkColors
 import com.leejlredstar.redefinencm.kmp.ui.theme.buildContentAccentPalette
@@ -32,12 +33,22 @@ import kotlin.test.assertTrue
 @OptIn(ExperimentalComposeUiApi::class)
 class LandscapeNowPlayingRenderTest {
     @Test
-    fun lyricsDrawIntoStatusBarWhileCollapseAndFooterStayInSafePanes() {
+    fun lyricsDrawIntoTheSystemBarsWhileControlsStayInSafePanes() {
         val safeOrigin = IntOffset(40, 28)
         val safeViewport = IntRect(0, 0, 920, 556)
         val panes = assertNotNull(landscapePlayerPanes(safeViewport, Density(1f), null, wideWindow = true))
-        val overlap = amllStatusBarOverlap(safeTop = safeOrigin.y, statusBarTop = 28, obstructedTop = 8)
-        val lyricViewport = amllLyricViewport(panes.lyrics, overlap, fold = null)
+        val statusBarOverlap = amllStatusBarOverlap(safeTop = safeOrigin.y, statusBarTop = 28, obstructedTop = 8)
+        val navigationBarOverlap = amllNavigationBarOverlap(
+            safeBottom = 600 - safeOrigin.y - safeViewport.height,
+            chromeBottom = 16,
+            obstructedBottom = 0,
+        )
+        val lyricViewport = amllLyricViewport(
+            panes.lyrics,
+            statusBarOverlap,
+            fold = null,
+            navigationBarOverlap = navigationBarOverlap,
+        )
         val palette = buildContentAccentPalette(DarkColors.primaryContainer, DarkColors)
         var collapsed = 0
         val scene = ImageComposeScene(width = 1_000, height = 600, density = Density(1f)) {
@@ -67,6 +78,9 @@ class LandscapeNowPlayingRenderTest {
                     assertEquals(Color.Green.toArgb(), pixels.getColor(lyricLeft + 1, safeOrigin.y - 1))
                     assertEquals(Color.Black.toArgb(), pixels.getColor(lyricLeft - 1, safeOrigin.y - 1))
                     assertEquals(Color.Black.toArgb(), pixels.getColor(lyricLeft + 1, 7))
+                    // The column runs to the window's bottom edge, not to the safe pane.
+                    assertEquals(Color.Green.toArgb(), pixels.getColor(lyricLeft + 1, 592))
+                    assertEquals(Color.Black.toArgb(), pixels.getColor(lyricLeft - 1, 592))
                 }
             }
             val nodes = scene.semanticsOwners.flatMap { it.getAllSemanticsNodes(mergingEnabled = true) }
@@ -76,6 +90,7 @@ class LandscapeNowPlayingRenderTest {
             val collapse = bounds(strings.collapsePlayer)
             assertEquals(Rect(56f, 28f, 104f, 76f), collapse)
             val footer = bounds(strings.openLyrics)
+            // The footer stays above the navigation bar even though the words run behind it.
             assertTrue(footer.left >= lyricLeft && footer.top > collapse.bottom && footer.bottom <= 584f)
             scene.sendPointerEvent(PointerEventType.Press, collapse.center, type = PointerType.Touch)
             scene.sendPointerEvent(PointerEventType.Release, collapse.center, type = PointerType.Touch)

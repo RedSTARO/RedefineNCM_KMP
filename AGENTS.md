@@ -967,7 +967,9 @@ Desktop rail's now-playing action, and OS/deep-link now-playing requests open
 `PushedDest.NowPlaying` → `ui/screen/NowPlayingScreen.kt`. Portrait and constrained windows
 keep the expressive artwork, wavy seek track and floating toolbar. Wide landscape uses an
 edge-to-edge artwork palette, a permanent transport deck on the left and the existing AMLL
-viewport on the right. The inline pane and the dedicated lyric page share the renderer, the
+viewport on the right. On Android the inline lyric column runs behind the transparent status and
+navigation bars, while the deck, footer actions and top-left collapse arrow stay in safe panes.
+The inline pane and the dedicated lyric page share the renderer, the
 same media-scoped lyric and playback inputs, and the landscape-derived artwork backdrop. It
 uses Material Color Utilities' Celebi quantizer and Score to rank up to five cover seeds. Dark,
 muted HCT shades form the background and five soft-edged patches. A cover with fewer seeds uses

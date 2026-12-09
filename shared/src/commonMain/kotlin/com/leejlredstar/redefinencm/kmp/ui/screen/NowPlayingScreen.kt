@@ -135,6 +135,7 @@ import com.leejlredstar.redefinencm.kmp.ui.amll.AmllArtworkBackdrop
 import com.leejlredstar.redefinencm.kmp.ui.amll.AmllArtworkSelection
 import com.leejlredstar.redefinencm.kmp.ui.amll.LandscapeNowPlayingLyrics
 import com.leejlredstar.redefinencm.kmp.ui.amll.amllLyricViewport
+import com.leejlredstar.redefinencm.kmp.ui.amll.amllNavigationBarOverlap
 import com.leejlredstar.redefinencm.kmp.ui.amll.amllStatusBarOverlap
 import com.leejlredstar.redefinencm.kmp.ui.amll.rememberAmllArtworkPalette
 import com.leejlredstar.redefinencm.kmp.ui.amll.rememberAmllBackdropBpm
@@ -253,6 +254,8 @@ fun NowPlayingScreen(
         )
         val full = IntRect(0, 0, safePane.width, safePane.height)
         val safeOrigin = IntOffset(left, top)
+        // The window's own bottom edge. Only the inline landscape lyrics may reach it.
+        val bottomInset = (constraints.maxHeight - safePane.bottom).coerceAtLeast(0)
         val fold = LocalWindowFold.current.takeIf { android }?.let { PlaybackFold(it, safeOrigin) }
         val landscape = landscapePlayerPanes(full, density, fold, wideWindow)
         val (artPane, controlPane) = nowPlayingPanes(full, density, fold, wideWindow)
@@ -323,7 +326,13 @@ fun NowPlayingScreen(
                 ),
             )
             val statusBarOverlap = if (android) amllStatusBarOverlap(top, density) else 0
-            val lyricViewport = amllLyricViewport(landscape.lyrics, statusBarOverlap, fold)
+            val navigationBarOverlap = if (android) amllNavigationBarOverlap(bottomInset, density) else 0
+            val lyricViewport = amllLyricViewport(
+                landscape.lyrics,
+                statusBarOverlap,
+                fold,
+                navigationBarOverlap,
+            )
             LandscapeNowPlayingLayout(
                 panes = landscape,
                 safeOrigin = safeOrigin,
