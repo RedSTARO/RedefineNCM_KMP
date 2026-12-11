@@ -22,6 +22,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CornerSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -93,6 +95,14 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 private val GalleryGap = 8.dp
+
+/** The gallery silhouette: the Material arch, with the printed foot's corners lightly eased. */
+private val GalleryCardFrame = RoundedCornerShape(
+    topStart = CornerSize(50),
+    topEnd = CornerSize(50),
+    bottomStart = CornerSize(18.dp),
+    bottomEnd = CornerSize(18.dp),
+)
 private val GalleryLabelInset = 14.dp
 
 /** Where a caption stops fitting: below this the item is a cover-only peek, as Material intends. */
@@ -102,11 +112,11 @@ private val GalleryPlayCountMinWidth = 120.dp
 /**
  * The Recommended Playlists gallery.
  *
- * A Material multi-browse carousel: one focal sleeve per keyline, the neighbours narrowing into
- * peeks. Item text is optional and adapts to the item's current keyline (Material's own carousel
- * guidance), so a peek stays pure artwork while the open sleeve carries its title and play count
- * on a scrim. The whole gallery is a list of covers first; labels never live on a separate paper
- * strip below the artwork.
+ * A Material multi-browse carousel of arched sleeves: one focal cover per keyline, the
+ * neighbours narrowing into peeks. Item text is optional and adapts to the item's current
+ * keyline (Material's own carousel guidance), so a peek stays pure artwork while the open sleeve
+ * carries its title and play count on a scrim. The whole gallery is a list of covers first;
+ * labels never live on a separate paper strip below the artwork.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -245,7 +255,9 @@ internal fun HomeGalleryCard(
     val info = mask?.carouselItemDrawInfo
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val frame = MaterialTheme.shapes.extraLarge
+    // An M3 arched sleeve: a semicircular top, a flat printed foot. The dome is half the
+    // *width*, so it stays an arch while a peek narrows instead of stretching into a capsule.
+    val frame = GalleryCardFrame
     val silhouette = mask?.rememberMaskShape(frame) ?: frame
     // Visible keylines are already touch-sized. The tiny peeks travelling out of the viewport
     // must not acquire invisible 48 dp-wide targets over the neighbouring sleeves.
